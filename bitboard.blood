@@ -1,0 +1,269 @@
+namespace blood_chess
+
+// Square indexing: a1 = 0, b1 = 1, ..., h1 = 7, a2 = 8, ..., h8 = 63.
+pub const NO_SQ: u8 = 64
+
+pub const WHITE: u8 = 0
+pub const BLACK: u8 = 1
+
+// Piece indices: 0..5 white, 6..11 black, 12 empty.
+pub const WP: u8 = 0
+pub const WN: u8 = 1
+pub const WB: u8 = 2
+pub const WR: u8 = 3
+pub const WQ: u8 = 4
+pub const WK: u8 = 5
+pub const BP: u8 = 6
+pub const BN: u8 = 7
+pub const BB: u8 = 8
+pub const BR: u8 = 9
+pub const BQ: u8 = 10
+pub const BK: u8 = 11
+pub const EMPTY: u8 = 12
+
+// Piece kind (0..5)
+pub const PAWN: u8 = 0
+pub const KNIGHT: u8 = 1
+pub const BISHOP: u8 = 2
+pub const ROOK: u8 = 3
+pub const QUEEN: u8 = 4
+pub const KING: u8 = 5
+
+// Castling rights bitmask
+pub const CASTLE_WK: u8 = 1
+pub const CASTLE_WQ: u8 = 2
+pub const CASTLE_BK: u8 = 4
+pub const CASTLE_BQ: u8 = 8
+
+// Move flags
+pub const FLAG_NORMAL: u32 = 0
+pub const FLAG_EP: u32 = 1
+pub const FLAG_CASTLE: u32 = 2
+pub const FLAG_DOUBLE_PUSH: u32 = 3
+
+// File & rank masks
+pub const FILE_A: u64 = 0x0101010101010101
+pub const FILE_H: u64 = 0x8080808080808080
+pub const NOT_FILE_A: u64 = 0xFEFEFEFEFEFEFEFE
+pub const NOT_FILE_H: u64 = 0x7F7F7F7F7F7F7F7F
+pub const NOT_FILE_AB: u64 = 0xFCFCFCFCFCFCFCFC
+pub const NOT_FILE_GH: u64 = 0x3F3F3F3F3F3F3F3F
+
+pub const RANK_1: u64 = 0x00000000000000FF
+pub const RANK_2: u64 = 0x000000000000FF00
+pub const RANK_7: u64 = 0x00FF000000000000
+pub const RANK_8: u64 = 0xFF00000000000000
+
+// Move encoding helpers: from (0..5), to (6..11), promo (12..14), flags (15..16)
+pub fn encode_move(from: u8, to: u8, promo: u8, flags: u32) -> u32 {
+    from.to_u32() | (to.to_u32() << 6) | (promo.to_u32() << 12) | (flags << 15)
+}
+
+pub fn move_from(mv: u32) -> u8 {
+    (mv & 63).to_u8()
+}
+
+pub fn move_to(mv: u32) -> u8 {
+    ((mv >> 6) & 63).to_u8()
+}
+
+pub fn move_promo(mv: u32) -> u8 {
+    ((mv >> 12) & 7).to_u8()
+}
+
+pub fn move_flags(mv: u32) -> u32 {
+    (mv >> 15) & 3
+}
+
+pub fn piece_color(p: u8) -> u8 {
+    if p < 6 { WHITE } else { BLACK }
+}
+
+pub fn piece_kind(p: u8) -> u8 {
+    if p < 6 { p } else { p - 6 }
+}
+
+pub fn make_piece(color: u8, kind: u8) -> u8 {
+    color * 6 + kind
+}
+
+pub fn sq_file(sq: u8) -> u8 {
+    sq & 7
+}
+
+pub fn sq_rank(sq: u8) -> u8 {
+    sq >> 3
+}
+
+pub fn sq_bit(sq: u8) -> u64 {
+    1u64 << sq.to_u64()
+}
+
+@overflow(wrap)
+pub fn pop_count(x: u64) -> u64 {
+    let v: u64 = x
+    let c: u64 = 0
+    while v != 0 {
+        v = v & (v - 1)
+        c += 1
+    }
+    c
+}
+
+@overflow(wrap)
+pub fn lsb_index(x: u64) -> u8 {
+    if x == 0 { return NO_SQ }
+    let v: u64 = x
+    let idx: u8 = 0
+    while (v & 1) == 0 {
+        v = v >> 1
+        idx += 1
+    }
+    idx
+}
+
+pub fn other_color(c: u8) -> u8 {
+    c ^ 1
+}
+
+// Non-sliding attacks
+pub fn pawn_attacks_bb(sq: u8, color: u8) -> u64 {
+    let b = sq_bit(sq)
+    if color == WHITE {
+        ((b << 7) & NOT_FILE_H) | ((b << 9) & NOT_FILE_A)
+    } else {
+        ((b >> 9) & NOT_FILE_H) | ((b >> 7) & NOT_FILE_A)
+    }
+}
+
+pub fn knight_attacks_bb(sq: u8) -> u64 {
+    let b = sq_bit(sq)
+    let a1 = (b << 17) & NOT_FILE_A
+    let a2 = (b << 10) & NOT_FILE_AB
+    let a3 = (b >> 6) & NOT_FILE_AB
+    let a4 = (b >> 15) & NOT_FILE_A
+    let a5 = (b << 15) & NOT_FILE_H
+    let a6 = (b << 6) & NOT_FILE_GH
+    let a7 = (b >> 10) & NOT_FILE_GH
+    let a8 = (b >> 17) & NOT_FILE_H
+    a1 | a2 | a3 | a4 | a5 | a6 | a7 | a8
+}
+
+pub fn king_attacks_bb(sq: u8) -> u64 {
+    let b = sq_bit(sq)
+    let mut_b = ((b << 1) & NOT_FILE_A) | ((b >> 1) & NOT_FILE_H)
+    let h = b | mut_b
+    mut_b | (h << 8) | (h >> 8)
+}
+
+@overflow(wrap)
+fn ray_attacks(sq: u8, occ: u64, dr: i32, df: i32) -> u64 {
+    let r: i32 = sq_rank(sq).to_i32() + dr
+    let f: i32 = sq_file(sq).to_i32() + df
+    let out: u64 = 0
+    while r >= 0 && r < 8 && f >= 0 && f < 8 {
+        let s: u8 = (r * 8 + f).to_u8()
+        let bit = sq_bit(s)
+        out = out | bit
+        if (occ & bit) != 0 {
+            break
+        }
+        r += dr
+        f += df
+    }
+    out
+}
+
+pub fn rook_attacks_bb(sq: u8, occ: u64) -> u64 {
+    ray_attacks(sq, occ, 1, 0)
+        | ray_attacks(sq, occ, -1, 0)
+        | ray_attacks(sq, occ, 0, 1)
+        | ray_attacks(sq, occ, 0, -1)
+}
+
+pub fn bishop_attacks_bb(sq: u8, occ: u64) -> u64 {
+    ray_attacks(sq, occ, 1, 1)
+        | ray_attacks(sq, occ, 1, -1)
+        | ray_attacks(sq, occ, -1, 1)
+        | ray_attacks(sq, occ, -1, -1)
+}
+
+pub fn queen_attacks_bb(sq: u8, occ: u64) -> u64 {
+    rook_attacks_bb(sq, occ) | bishop_attacks_bb(sq, occ)
+}
+
+pub fn sq_to_str(sq: u8) -> str {
+    if sq >= 64 { return "-" }
+    let files = "abcdefgh"
+    let ranks = "12345678"
+    let f = sq_file(sq).to_u64()
+    let r = sq_rank(sq).to_u64()
+    let b = std.bytes.Bytes.with_capacity(2)
+    b.push_byte(files.byte(f))
+    b.push_byte(ranks.byte(r))
+    b.to_str() ?? "--"
+}
+
+pub fn parse_sq(s: str) -> u8 {
+    if s.len() < 2 { return NO_SQ }
+    let fc = s.byte(0)
+    let rc = s.byte(1)
+    if fc < 97 || fc > 104 { return NO_SQ }
+    if rc < 49 || rc > 56 { return NO_SQ }
+    (rc - 49) * 8 + (fc - 97)
+}
+
+pub fn move_to_uci(mv: u32) -> str {
+    if mv == 0 { return "0000" }
+    let b = std.bytes.Bytes.with_capacity(5)
+    let from = move_from(mv)
+    let to = move_to(mv)
+    let promo = move_promo(mv)
+    let files = "abcdefgh"
+    let ranks = "12345678"
+    b.push_byte(files.byte(sq_file(from).to_u64()))
+    b.push_byte(ranks.byte(sq_rank(from).to_u64()))
+    b.push_byte(files.byte(sq_file(to).to_u64()))
+    b.push_byte(ranks.byte(sq_rank(to).to_u64()))
+    if promo == 1 { b.push_byte(110) } // n
+    if promo == 2 { b.push_byte(98) }  // b
+    if promo == 3 { b.push_byte(114) } // r
+    if promo == 4 { b.push_byte(113) } // q
+    b.to_str() ?? "0000"
+}
+
+pub fn piece_to_char(p: u8) -> u8 {
+    match p {
+        0 => 80,  // P
+        1 => 78,  // N
+        2 => 66,  // B
+        3 => 82,  // R
+        4 => 81,  // Q
+        5 => 75,  // K
+        6 => 112, // p
+        7 => 110, // n
+        8 => 98,  // b
+        9 => 114, // r
+        10 => 113,// q
+        11 => 107,// k
+        _ => 46,  // .
+    }
+}
+
+pub fn char_to_piece(c: u8) -> u8 {
+    match c {
+        80 => WP,
+        78 => WN,
+        66 => WB,
+        82 => WR,
+        81 => WQ,
+        75 => WK,
+        112 => BP,
+        110 => BN,
+        98 => BB,
+        114 => BR,
+        113 => BQ,
+        107 => BK,
+        _ => EMPTY,
+    }
+}

@@ -1,0 +1,827 @@
+namespace blood_chess
+
+pub const INF: i32 = 32000
+pub const MATE_SCORE: i32 = 30000
+pub const MATE_THRESHOLD: i32 = 29000
+pub const MAX_PLY: u64 = 64
+
+pub const TT_NONE: u8 = 0
+pub const TT_EXACT: u8 = 1
+pub const TT_LOWER: u8 = 2
+pub const TT_UPPER: u8 = 3
+
+// Default 2^18 = 262,144 TT entries (~6 MB)
+const DEFAULT_TT_LEN: u64 = 262144
+
+@derive(Copy)
+pub struct TTEntry {
+    pub key: u64
+    pub score: i32
+    pub best_move: u32
+    pub depth: i32
+    pub flag: u8
+}
+
+pub struct SearchResult {
+    pub best_move: u32
+    pub score: i32
+    pub depth: i32
+    pub nodes: u64
+    pub pv: Vec<u32>
+}
+
+pub struct Engine {
+    pub tt: Vec<TTEntry>
+    pub tt_mask: u64
+    pub killers: Vec<u32>  // MAX_PLY * 2
+    pub history: Vec<i32>  // 2 * 64 * 64 = 8192
+    pub mt: MagicTables
+    pub nnue: NnueWeights
+    pub use_nnue: bool
+    pub threads: u64
+    pub nodes: u64
+    pub max_nodes: u64
+    pub start_ns: u64
+    pub hard_stop_ns: u64
+    pub stream_info: bool
+    pub aborted: bool
+}
+
+pub fn Engine.new() -> Engine {
+    let tt: Vec<TTEntry> = Vec.with_capacity(DEFAULT_TT_LEN)
+    let empty_tt = TTEntry { key: 0, score: 0, best_move: 0, depth: 0, flag: TT_NONE }
+    for _ in 0..DEFAULT_TT_LEN { tt.push(empty_tt) }
+
+    let killers: Vec<u32> = Vec.with_capacity(MAX_PLY * 2)
+    for _ in 0..(MAX_PLY * 2) { killers.push(0) }
+
+    let history: Vec<i32> = Vec.with_capacity(8192)
+    for _ in 0..8192u64 { history.push(0) }
+
+    Engine {
+        tt,
+        tt_mask: DEFAULT_TT_LEN - 1,
+        killers,
+        history,
+        mt: MagicTables.new(),
+        nnue: NnueWeights.empty(),
+        use_nnue: false,
+        threads: 1,
+        nodes: 0,
+        max_nodes: 0,
+        start_ns: 0,
+        hard_stop_ns: 0,
+        stream_info: false,
+        aborted: false,
+    }
+}
+
+pub fn Engine.resize_tt_mb(mut e: Engine, mb: u64) {
+    let clamped = if mb < 1 { 1 } else if mb > 256 { 256 } else { mb }
+    // ~24 bytes per TTEntry -> compute largest power of two <= bytes / 24
+    let target = (clamped * 1024 * 1024) / 24
+    let sz: u64 = 1024
+    while sz * 2 <= target {
+        sz = sz * 2
+    }
+    let tt: Vec<TTEntry> = Vec.with_capacity(sz)
+    let empty_tt = TTEntry { key: 0, score: 0, best_move: 0, depth: 0, flag: TT_NONE }
+    for _ in 0..sz { tt.push(empty_tt) }
+    e.tt = tt
+    e.tt_mask = sz - 1
+}
+
+pub fn Engine.clear_tt(mut e: Engine) {
+    let empty_tt = TTEntry { key: 0, score: 0, best_move: 0, depth: 0, flag: TT_NONE }
+    for i in 0..e.tt.len() { e.tt[i] = empty_tt }
+}
+
+pub fn Engine.clear_heuristics(mut e: Engine) {
+    for i in 0..e.killers.len() { e.killers[i] = 0 }
+    for i in 0..e.history.len() { e.history[i] = 0 }
+}
+
+priv fn score_to_tt(score: i32, ply: i32) -> i32 {
+    if score > MATE_THRESHOLD { return score + ply }
+    if score < (0 - MATE_THRESHOLD) { return score - ply }
+    score
+}
+
+priv fn score_from_tt(score: i32, ply: i32) -> i32 {
+    if score > MATE_THRESHOLD { return score - ply }
+    if score < (0 - MATE_THRESHOLD) { return score + ply }
+    score
+}
+
+priv fn is_capture(p: Position, mv: u32) -> bool {
+    let flags = move_flags(mv)
+    if flags == FLAG_EP { return true }
+    p.mailbox[move_to(mv).to_u64()] != EMPTY
+}
+
+priv fn eval_pos(e: Engine, p: Position) -> i32 {
+    if e.use_nnue && e.nnue.loaded {
+        let acc = NnueAccumulator.new(e.nnue)
+        acc.refresh(e.nnue, p)
+        return nnue_evaluate(acc, e.nnue, p.side)
+    }
+    evaluate_incremental(p)
+}
+
+// Static Exchange Evaluation (SEE) with full x-ray slider discovery via Magic Bitboards.
+// Returns the net material gain/loss for the side making `mv`.
+@overflow(wrap)
+pub fn see(p: Position, mt: MagicTables, mv: u32) -> i32 {
+    let from = move_from(mv)
+    let to = move_to(mv)
+    let promo = move_promo(mv)
+    let flags = move_flags(mv)
+
+    let attacker = p.mailbox[from.to_u64()]
+    if attacker == EMPTY { return 0 }
+    let victim = if flags == FLAG_EP {
+        make_piece(other_color(p.side), PAWN)
+    } else {
+        p.mailbox[to.to_u64()]
+    }
+    if victim == EMPTY && promo == 0 { return 0 }
+
+    let gain: Vec<i32> = Vec.with_capacity(32)
+    for _ in 0..32u64 { gain.push(0) }
+
+    let occ = p.occ[2] ^ sq_bit(from)
+    if flags == FLAG_EP {
+        let cap_sq: u8 = if p.side == WHITE { to - 8 } else { to + 8 }
+        occ = occ ^ sq_bit(cap_sq)
+    }
+
+    let first_val = if victim == EMPTY { 0 } else { mvv_value(piece_kind(victim)) }
+    let cur_val = if promo > 0 { mvv_value(promo) } else { mvv_value(piece_kind(attacker)) }
+    if promo > 0 {
+        first_val += mvv_value(promo) - mvv_value(PAWN)
+    }
+    gain[0] = first_val
+
+    let d: u64 = 0
+    let side = other_color(p.side)
+    let attackers = p.attackers_to_sq(mt, to, occ) & occ
+
+    while d < 31 {
+        let side_att = attackers & p.occ[side.to_u64()]
+        if side_att == 0 { break }
+
+        // Pick least valuable attacker of `side`
+        let lva_sq: u8 = NO_SQ
+        let lva_kind: u8 = 6
+        for k in 0..6u8 {
+            let kbb = side_att & p.bb[make_piece(side, k).to_u64()]
+            if kbb != 0 {
+                lva_sq = lsb_index(kbb)
+                lva_kind = k
+                break
+            }
+        }
+        if lva_sq == NO_SQ { break }
+
+        d += 1
+        gain[d] = cur_val - gain[d - 1]
+        if (0 - gain[d - 1]) < 0 && gain[d] < 0 {
+            break
+        }
+        cur_val = mvv_value(lva_kind)
+
+        occ = occ ^ sq_bit(lva_sq)
+        // Reveal x-ray sliders after removing `lva_sq`
+        let bq = p.bb[WB.to_u64()] | p.bb[BB.to_u64()] | p.bb[WQ.to_u64()] | p.bb[BQ.to_u64()]
+        let rq = p.bb[WR.to_u64()] | p.bb[BR.to_u64()] | p.bb[WQ.to_u64()] | p.bb[BQ.to_u64()]
+        attackers = attackers | (mt.bishop_attacks(to, occ) & bq) | (mt.rook_attacks(to, occ) & rq)
+        attackers = attackers & occ
+        side = other_color(side)
+    }
+
+    // Negamax unwind
+    while d > 0 {
+        let prev = 0 - gain[d]
+        if prev < gain[d - 1] {
+            gain[d - 1] = prev
+        }
+        d -= 1
+    }
+    gain[0]
+}
+
+priv fn move_score(e: Engine, p: Position, mv: u32, tt_move: u32, ply: u64) -> i32 {
+    if mv == tt_move && tt_move != 0 {
+        return 10000000
+    }
+    let from = move_from(mv)
+    let to = move_to(mv)
+    let promo = move_promo(mv)
+    let flags = move_flags(mv)
+    let attacker = p.mailbox[from.to_u64()]
+    let victim = if flags == FLAG_EP {
+        make_piece(other_color(p.side), PAWN)
+    } else {
+        p.mailbox[to.to_u64()]
+    }
+
+    if victim != EMPTY {
+        let atk_v = mvv_value(piece_kind(attacker))
+        let vic_v = mvv_value(piece_kind(victim))
+        let promo_bonus = if promo > 0 { mvv_value(promo) } else { 0 }
+        let mvv = vic_v * 10 - atk_v + promo_bonus
+        // SEE ordering: good/equal captures above quiets; losing captures below quiets
+        let see_val = see(p, e.mt, mv)
+        if see_val >= 0 {
+            return 1000000 + mvv
+        }
+        return -500000 + see_val + mvv / 100
+    }
+    if promo > 0 {
+        return 900000 + mvv_value(promo)
+    }
+    if ply < MAX_PLY {
+        let k0 = e.killers[ply * 2]
+        let k1 = e.killers[ply * 2 + 1]
+        if mv == k0 { return 800000 }
+        if mv == k1 { return 790000 }
+    }
+    let hidx = p.side.to_u64() * 4096 + from.to_u64() * 64 + to.to_u64()
+    e.history[hidx]
+}
+
+priv fn pick_best(mut moves: Vec<u32>, mut scores: Vec<i32>, start: u64) -> u32 {
+    let best_idx = start
+    let best_sc = scores[start]
+    let n = moves.len()
+    for i in (start + 1)..n {
+        if scores[i] > best_sc {
+            best_sc = scores[i]
+            best_idx = i
+        }
+    }
+    if best_idx != start {
+        let tm = moves[start]
+        moves[start] = moves[best_idx]
+        moves[best_idx] = tm
+        let ts = scores[start]
+        scores[start] = scores[best_idx]
+        scores[best_idx] = ts
+    }
+    moves[start]
+}
+
+priv fn check_limits(mut e: Engine) -> bool {
+    if e.aborted { return true }
+    if e.max_nodes > 0 && e.nodes >= e.max_nodes {
+        e.aborted = true
+        return true
+    }
+    false
+}
+
+priv fn Engine.qsearch(mut e: Engine, mut p: Position, z: Zobrist, alpha_in: i32, beta: i32, ply: i32) -> i32 {
+    e.nodes += 1
+    if check_limits(mut e) {
+        return 0
+    }
+    if ply.to_u64() >= MAX_PLY - 1 {
+        return eval_pos(e, p)
+    }
+    if p.is_insufficient_material() {
+        return 0
+    }
+
+    let alpha = alpha_in
+    let in_chk = p.in_check_magic(e.mt, p.side)
+    let stand_pat = eval_pos(e, p)
+
+    if !in_chk {
+        if stand_pat >= beta {
+            return beta
+        }
+        if stand_pat > alpha {
+            alpha = stand_pat
+        }
+    }
+
+    let moves: Vec<u32> = Vec.with_capacity(32)
+    p.gen_pseudo_moves_magic(e.mt, !in_chk, mut moves)
+    let scores: Vec<i32> = Vec.with_capacity(moves.len())
+    for i in 0..moves.len() {
+        scores.push(move_score(e, p, moves[i], 0, ply.to_u64()))
+    }
+
+    let us = p.side
+    let legal_count: u64 = 0
+    for i in 0..moves.len() {
+        let mv = pick_best(mut moves, mut scores, i)
+
+        // Delta pruning + SEE pruning in qsearch when not in check
+        if !in_chk && move_promo(mv) == 0 {
+            let cap = if move_flags(mv) == FLAG_EP { PAWN } else { piece_kind(p.mailbox[move_to(mv).to_u64()]) }
+            let cap_val = mvv_value(cap)
+            if stand_pat + cap_val + 200 < alpha {
+                continue
+            }
+            if see(p, e.mt, mv) < 0 {
+                continue
+            }
+        }
+
+        p.make_move(z, mv)
+        if p.in_check_magic(e.mt, us) {
+            p.unmake_move(z)
+            continue
+        }
+        legal_count += 1
+        let sc = 0 - e.qsearch(mut p, z, 0 - beta, 0 - alpha, ply + 1)
+        p.unmake_move(z)
+
+        if e.aborted { return 0 }
+        if sc >= beta {
+            return beta
+        }
+        if sc > alpha {
+            alpha = sc
+        }
+    }
+
+    if in_chk && legal_count == 0 {
+        return (0 - MATE_SCORE) + ply
+    }
+    alpha
+}
+
+priv fn Engine.negamax(
+    mut e: Engine,
+    mut p: Position,
+    z: Zobrist,
+    depth_in: i32,
+    alpha_in: i32,
+    beta: i32,
+    ply: i32,
+    allow_null: bool,
+    excluded: u32,
+) -> i32 {
+    e.nodes += 1
+    if check_limits(mut e) {
+        return 0
+    }
+
+    let is_root = ply == 0
+    let is_pv = (beta - alpha_in) > 1
+    let alpha = alpha_in
+    let orig_alpha = alpha_in
+
+    if !is_root {
+        if p.is_fifty_move_draw() || p.is_repetition(2) || p.is_insufficient_material() {
+            return 0
+        }
+        if ply.to_u64() >= MAX_PLY - 1 {
+            return eval_pos(e, p)
+        }
+        // Mate distance pruning
+        let mp_alpha = if alpha > (0 - MATE_SCORE + ply) { alpha } else { 0 - MATE_SCORE + ply }
+        let mp_beta = if beta < (MATE_SCORE - ply - 1) { beta } else { MATE_SCORE - ply - 1 }
+        if mp_alpha >= mp_beta {
+            return mp_alpha
+        }
+        alpha = mp_alpha
+    }
+
+    let in_chk = p.in_check_magic(e.mt, p.side)
+    let depth = if in_chk { depth_in + 1 } else { depth_in }
+
+    if depth <= 0 {
+        return e.qsearch(mut p, z, alpha, beta, ply)
+    }
+
+    // TT probe (skipped when searching a singular-extension exclusion)
+    let tt_idx = p.hash & e.tt_mask
+    let tt_entry = e.tt[tt_idx]
+    let tt_move: u32 = 0
+    let tt_score: i32 = 0
+    let tt_hit = false
+    if excluded == 0 && tt_entry.flag != TT_NONE && tt_entry.key == p.hash {
+        tt_hit = true
+        tt_move = tt_entry.best_move
+        tt_score = score_from_tt(tt_entry.score, ply)
+        if !is_pv && tt_entry.depth >= depth {
+            if tt_entry.flag == TT_EXACT { return tt_score }
+            if tt_entry.flag == TT_LOWER && tt_score >= beta { return tt_score }
+            if tt_entry.flag == TT_UPPER && tt_score <= alpha { return tt_score }
+        }
+    }
+
+    // Internal Iterative Reductions (IIR): reduce depth when no TT move is available
+    if depth >= 4 && tt_move == 0 && !in_chk && excluded == 0 {
+        depth -= 1
+    }
+
+    let static_eval = if in_chk { 0 - INF } else { eval_pos(e, p) }
+
+    // Reverse Futility Pruning (non-PV, not in check, shallow depth)
+    if excluded == 0 && !is_pv && !in_chk && depth <= 3 && beta < MATE_THRESHOLD && beta > (0 - MATE_THRESHOLD) {
+        if static_eval - 120 * depth >= beta {
+            return static_eval
+        }
+    }
+
+    // Null Move Pruning
+    if excluded == 0 && allow_null && !is_pv && !in_chk && depth >= 3 && p.has_non_pawn_material(p.side) {
+        let r: i32 = 2 + depth / 4
+        p.make_null_move(z)
+        let nscore = 0 - e.negamax(mut p, z, depth - 1 - r, 0 - beta, 0 - beta + 1, ply + 1, false, 0)
+        p.unmake_null_move()
+        if e.aborted { return 0 }
+        if nscore >= beta && nscore < MATE_THRESHOLD {
+            return beta
+        }
+    }
+
+    // ProbCut: at high depth, verify if a good capture beats beta + margin at reduced depth
+    if excluded == 0 && !is_pv && !in_chk && depth >= 5 && beta < MATE_THRESHOLD && beta > (0 - MATE_THRESHOLD) {
+        let rbeta = beta + 200
+        let pc_moves: Vec<u32> = Vec.with_capacity(24)
+        p.gen_pseudo_moves_magic(e.mt, true, mut pc_moves)
+        let pc_scores: Vec<i32> = Vec.with_capacity(pc_moves.len())
+        for i in 0..pc_moves.len() {
+            pc_scores.push(move_score(e, p, pc_moves[i], tt_move, ply.to_u64()))
+        }
+        let us_pc = p.side
+        for i in 0..pc_moves.len() {
+            let mv = pick_best(mut pc_moves, mut pc_scores, i)
+            if see(p, e.mt, mv) < rbeta - static_eval {
+                continue
+            }
+            p.make_move(z, mv)
+            if p.in_check_magic(e.mt, us_pc) {
+                p.unmake_move(z)
+                continue
+            }
+            let sc = 0 - e.qsearch(mut p, z, 0 - rbeta, 0 - rbeta + 1, ply + 1)
+            if !e.aborted && sc >= rbeta {
+                sc = 0 - e.negamax(mut p, z, depth - 4, 0 - rbeta, 0 - rbeta + 1, ply + 1, true, 0)
+            }
+            p.unmake_move(z)
+            if e.aborted { return 0 }
+            if sc >= rbeta {
+                return sc
+            }
+        }
+    }
+
+    let moves: Vec<u32> = Vec.with_capacity(64)
+    p.gen_pseudo_moves_magic(e.mt, false, mut moves)
+    let scores: Vec<i32> = Vec.with_capacity(moves.len())
+    for i in 0..moves.len() {
+        scores.push(move_score(e, p, moves[i], tt_move, ply.to_u64()))
+    }
+
+    let us = p.side
+    let best_score = 0 - INF
+    let best_move: u32 = 0
+    let legal_count: u64 = 0
+
+    for i in 0..moves.len() {
+        let mv = pick_best(mut moves, mut scores, i)
+        if mv == excluded {
+            continue
+        }
+        let cap = is_capture(p, mv)
+        let promo = move_promo(mv) > 0
+
+        // Futility Pruning (quiet moves at shallow depth when static eval is far below alpha)
+        if !is_root && !is_pv && !in_chk && !cap && !promo && legal_count >= 1
+            && depth <= 2 && alpha > (0 - MATE_THRESHOLD) && alpha < MATE_THRESHOLD
+        {
+            if static_eval + 150 * depth < alpha {
+                continue
+            }
+        }
+
+        // Late Move Pruning (LMP): skip very late quiet moves at shallow depths
+        if !is_root && !is_pv && !in_chk && !cap && !promo
+            && depth <= 2 && legal_count >= (depth.to_u64() * 8 + 4)
+        {
+            continue
+        }
+
+        // Singular Extensions: if TT move appears strictly better than all alternatives, extend +1
+        let ext: i32 = 0
+        if !is_root && excluded == 0 && mv == tt_move && tt_hit
+            && depth >= 8 && tt_entry.depth >= depth - 3
+            && tt_entry.flag != TT_UPPER
+            && tt_score > (0 - MATE_THRESHOLD) && tt_score < MATE_THRESHOLD
+        {
+            let sbeta = tt_score - depth * 2
+            let sdepth = (depth - 1) / 2
+            let sscore = e.negamax(mut p, z, sdepth, sbeta - 1, sbeta, ply, false, mv)
+            if e.aborted { return 0 }
+            if sscore < sbeta {
+                ext = 1
+            }
+        }
+
+        p.make_move(z, mv)
+        if p.in_check_magic(e.mt, us) {
+            p.unmake_move(z)
+            continue
+        }
+        legal_count += 1
+        let gives_chk = p.in_check_magic(e.mt, p.side)
+        let next_depth = depth - 1 + ext
+
+        let sc: i32 = 0
+        if legal_count == 1 {
+            sc = 0 - e.negamax(mut p, z, next_depth, 0 - beta, 0 - alpha, ply + 1, true, 0)
+        } else {
+            // Late Move Reductions (LMR)
+            let do_lmr = depth >= 3 && legal_count >= 4 && !in_chk && !gives_chk && !cap && !promo
+            let red: i32 = if do_lmr {
+                if legal_count >= 10 && depth >= 6 { 2 } else { 1 }
+            } else {
+                0
+            }
+            sc = 0 - e.negamax(mut p, z, next_depth - red, 0 - alpha - 1, 0 - alpha, ply + 1, true, 0)
+            if !e.aborted && red > 0 && sc > alpha {
+                sc = 0 - e.negamax(mut p, z, next_depth, 0 - alpha - 1, 0 - alpha, ply + 1, true, 0)
+            }
+            if !e.aborted && sc > alpha && sc < beta {
+                sc = 0 - e.negamax(mut p, z, next_depth, 0 - beta, 0 - alpha, ply + 1, true, 0)
+            }
+        }
+        p.unmake_move(z)
+
+        if e.aborted { return 0 }
+
+        if sc > best_score {
+            best_score = sc
+            best_move = mv
+            if sc > alpha {
+                alpha = sc
+                if sc >= beta {
+                    if !cap && !promo && ply.to_u64() < MAX_PLY {
+                        let kidx = ply.to_u64() * 2
+                        if e.killers[kidx] != mv {
+                            e.killers[kidx + 1] = e.killers[kidx]
+                            e.killers[kidx] = mv
+                        }
+                        let hidx = us.to_u64() * 4096 + move_from(mv).to_u64() * 64 + move_to(mv).to_u64()
+                        let bonus = depth * depth
+                        let cur_h = e.history[hidx]
+                        // History gravity: smoothly pull large entries back toward 0 to prevent saturation
+                        let clamped_bonus = if bonus > 10000 { 10000 } else { bonus }
+                        let next_h = cur_h + clamped_bonus - (cur_h * clamped_bonus) / 500000
+                        e.history[hidx] = next_h
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    if legal_count == 0 {
+        if in_chk {
+            return (0 - MATE_SCORE) + ply
+        }
+        return 0
+    }
+
+    if excluded == 0 {
+        let flag = if best_score <= orig_alpha {
+            TT_UPPER
+        } else if best_score >= beta {
+            TT_LOWER
+        } else {
+            TT_EXACT
+        }
+        if tt_entry.flag == TT_NONE || depth >= tt_entry.depth || tt_entry.key != p.hash || flag == TT_EXACT {
+            e.tt[tt_idx] = TTEntry {
+                key: p.hash,
+                score: score_to_tt(best_score, ply),
+                best_move,
+                depth,
+                flag,
+            }
+        }
+    }
+    best_score
+}
+
+pub fn Engine.extract_pv(e: Engine, mut p: Position, z: Zobrist, max_len: u64) -> Vec<u32> {
+    let pv: Vec<u32> = Vec.with_capacity(max_len)
+    let pushed: u64 = 0
+    for _ in 0..max_len {
+        let entry = e.tt[p.hash & e.tt_mask]
+        if entry.flag == TT_NONE || entry.key != p.hash || entry.best_move == 0 {
+            break
+        }
+        let mv = entry.best_move
+        let legal = p.gen_legal_moves(z)
+        let ok = for i in 0..legal.len() {
+            if legal[i] == mv {
+                break true
+            }
+        } else { false }
+        if !ok { break }
+        pv.push(mv)
+        p.make_move(z, mv)
+        pushed += 1
+        if p.is_repetition(2) { break }
+    }
+    for _ in 0..pushed {
+        p.unmake_move(z)
+    }
+    pv
+}
+
+priv fn search_single(
+    mut e: Engine,
+    mut p: Position,
+    z: Zobrist,
+    max_depth: i32,
+    max_nodes: u64,
+    max_time_ms: u64,
+) -> SearchResult needs { std.sys.Clock } {
+    e.nodes = 0
+    e.max_nodes = max_nodes
+    e.start_ns = if max_time_ms > 0 { std.sys.Clock.now() } else { 0 }
+    e.hard_stop_ns = if max_time_ms > 0 { e.start_ns + max_time_ms * 1000000 } else { 0 }
+    e.aborted = false
+    e.clear_heuristics()
+
+    let best_move: u32 = 0
+    let best_score: i32 = 0
+    let completed_depth: i32 = 0
+    let pv: Vec<u32> = []
+
+    let depth_limit = if max_depth < 1 { 1 } else { max_depth }
+    for d in 1..=depth_limit {
+        let alpha: i32 = 0 - INF
+        let beta: i32 = INF
+        if d >= 4 && best_score > (0 - MATE_THRESHOLD) && best_score < MATE_THRESHOLD {
+            alpha = best_score - 50
+            beta = best_score + 50
+        }
+        let sc = e.negamax(mut p, z, d, alpha, beta, 0, true, 0)
+        if !e.aborted && (sc <= alpha || sc >= beta) {
+            sc = e.negamax(mut p, z, d, 0 - INF, INF, 0, true, 0)
+        }
+        if e.aborted {
+            break
+        }
+        let entry = e.tt[p.hash & e.tt_mask]
+        if entry.key == p.hash && entry.best_move != 0 {
+            best_move = entry.best_move
+        }
+        best_score = sc
+        completed_depth = d
+        pv = e.extract_pv(mut p, z, d.to_u64() + 4)
+        if sc > MATE_THRESHOLD || sc < (0 - MATE_THRESHOLD) {
+            break
+        }
+        // Soft time limit: stop after completing an iteration if > 55% of time spent
+        if max_time_ms > 0 {
+            let elapsed = std.sys.Clock.now() - e.start_ns
+            if elapsed * 100 >= max_time_ms * 55000000 {
+                break
+            }
+        }
+    }
+
+    if best_move == 0 {
+        let legal = p.gen_legal_moves(z)
+        if legal.len() > 0 {
+            best_move = legal[0]
+        }
+    }
+
+    SearchResult {
+        best_move,
+        score: best_score,
+        depth: completed_depth,
+        nodes: e.nodes,
+        pv,
+    }
+}
+
+pub fn Engine.search_depth(
+    mut e: Engine,
+    mut p: Position,
+    z: Zobrist,
+    d: i32,
+    prev_score: i32,
+    max_nodes: u64,
+    start_ns: u64,
+    hard_stop_ns: u64,
+) -> SearchResult needs { std.sys.Clock } {
+    e.max_nodes = max_nodes
+    e.start_ns = start_ns
+    e.hard_stop_ns = hard_stop_ns
+    e.aborted = false
+
+    let alpha: i32 = 0 - INF
+    let beta: i32 = INF
+    if d >= 4 && prev_score > (0 - MATE_THRESHOLD) && prev_score < MATE_THRESHOLD {
+        alpha = prev_score - 50
+        beta = prev_score + 50
+    }
+    let sc = e.negamax(mut p, z, d, alpha, beta, 0, true, 0)
+    if !e.aborted && (sc <= alpha || sc >= beta) {
+        sc = e.negamax(mut p, z, d, 0 - INF, INF, 0, true, 0)
+    }
+    let best_move: u32 = 0
+    let entry = e.tt[p.hash & e.tt_mask]
+    if entry.key == p.hash && entry.best_move != 0 {
+        best_move = entry.best_move
+    }
+    let pv = if e.aborted { [] } else { e.extract_pv(mut p, z, d.to_u64() + 4) }
+    SearchResult { best_move, score: sc, depth: d, nodes: e.nodes, pv }
+}
+
+pub struct SmpJob {
+    pub fen: str
+    pub depth: i32
+    pub max_nodes: u64
+    pub max_time_ms: u64
+}
+
+pub struct SmpResult {
+    pub best_move: u32
+    pub score: i32
+    pub depth: i32
+    pub nodes: u64
+}
+
+priv fn smp_worker(move job: SmpJob) -> SmpResult {
+    let z = Zobrist.new()
+    let eng = Engine.new()
+    let pos_res = try Position.from_fen(job.fen, z)
+    match pos_res {
+        .Ok(pos) => {
+            let best_move: u32 = 0
+            let best_score: i32 = 0
+            let done_depth: i32 = 0
+            eng.nodes = 0
+            eng.max_nodes = job.max_nodes
+            eng.aborted = false
+            eng.clear_heuristics()
+            let limit = if job.depth < 1 { 1 } else { job.depth }
+            for d in 1..=limit {
+                let sc = eng.negamax(mut pos, z, d, 0 - INF, INF, 0, true, 0)
+                if eng.aborted { break }
+                let entry = eng.tt[pos.hash & eng.tt_mask]
+                if entry.key == pos.hash && entry.best_move != 0 { best_move = entry.best_move }
+                best_score = sc
+                done_depth = d
+                if sc > MATE_THRESHOLD || sc < (0 - MATE_THRESHOLD) { break }
+            }
+            SmpResult { best_move, score: best_score, depth: done_depth, nodes: eng.nodes }
+        }
+        .Err(_) => SmpResult { best_move: 0, score: 0, depth: 0, nodes: 0 },
+    }
+}
+
+pub fn Engine.search(mut e: Engine, mut p: Position, z: Zobrist, max_depth: i32, max_nodes: u64) -> SearchResult needs { std.sys.Threads, std.sys.Clock } {
+    e.search_timed(mut p, z, max_depth, max_nodes, 0)
+}
+
+pub fn Engine.search_timed(
+    mut e: Engine,
+    mut p: Position,
+    z: Zobrist,
+    max_depth: i32,
+    max_nodes: u64,
+    max_time_ms: u64,
+) -> SearchResult needs { std.sys.Threads, std.sys.Clock } {
+    if e.threads <= 1 {
+        return search_single(mut e, mut p, z, max_depth, max_nodes, max_time_ms)
+    }
+    let fen = p.to_fen()
+    let helpers = Vec.new_linear<std.sys.Thread<SmpResult>>()
+    for t in 1..e.threads {
+        let h_depth = if max_depth > 2 && (t & 1) == 1 { max_depth - 1 } else { max_depth }
+        let job = SmpJob { fen: fen.clone(), depth: h_depth, max_nodes, max_time_ms }
+        let spawned = std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, smp_worker)
+        match move spawned {
+            .Ok(th) => helpers.push_linear(move th)
+            .Err(_) => ()
+        }
+    }
+    let main_res = search_single(mut e, mut p, z, max_depth, max_nodes, max_time_ms)
+    let total_nodes = main_res.nodes
+    let best = main_res
+    helpers.drain_with { move th =>
+        let hr = th.join()
+        total_nodes += hr.nodes
+        if hr.depth > best.depth || (hr.depth == best.depth && hr.score > best.score && hr.best_move != 0) {
+            best.best_move = hr.best_move
+            best.score = hr.score
+            best.depth = hr.depth
+        }
+    }
+    best.nodes = total_nodes
+    best
+}

@@ -1,0 +1,322 @@
+namespace blood_chess
+
+// Standard UCI (Universal Chess Interface) loop for cutechess-cli / fastchess / GUI benchmarking.
+
+priv fn uci_println(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte(10)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+priv fn uci_format_score(score: i32) -> str {
+    if score > MATE_THRESHOLD {
+        let plies = MATE_SCORE - score
+        let moves = (plies + 1) / 2
+        return "mate $moves"
+    }
+    if score < (0 - MATE_THRESHOLD) {
+        let plies = MATE_SCORE + score
+        let moves = (plies + 1) / 2
+        return "mate -$moves"
+    }
+    "cp $score"
+}
+
+priv fn uci_format_pv(pv: Vec<u32>) -> str {
+    let parts: Vec<str> = Vec.with_capacity(pv.len())
+    for i in 0..pv.len() { parts.push(move_to_uci(pv[i])) }
+    std.text.join(parts, " ")
+}
+
+priv fn apply_uci_position(line: str, z: Zobrist, mut pos: Position) {
+    let tokens = line.split(" ")
+    if tokens.len() < 2 { return }
+    let idx: u64 = 1
+    if tokens[idx] == "startpos" {
+        let next = try Position.from_fen(START_FEN, z)
+        if next is .Ok(np) { pos = np }
+        idx += 1
+    } else if tokens[idx] == "fen" {
+        idx += 1
+        let fen_parts: Vec<str> = []
+        while idx < tokens.len() && tokens[idx] != "moves" {
+            fen_parts.push(tokens[idx].clone())
+            idx += 1
+        }
+        let fen_str = std.text.join(fen_parts, " ")
+        let next = try Position.from_fen(fen_str, z)
+        if next is .Ok(np) { pos = np }
+    }
+    if idx < tokens.len() && tokens[idx] == "moves" {
+        idx += 1
+        while idx < tokens.len() {
+            let mv_str = tokens[idx].trim()
+            if mv_str.len() > 0 {
+                let mv_opt = pos.find_legal_move(z, mv_str)
+                if mv_opt is .Some(mv) {
+                    pos.make_move(z, mv)
+                }
+            }
+            idx += 1
+        }
+    }
+}
+
+priv fn apply_uci_option(line: str, mut engine: Engine) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    // Format: setoption name <Name> value <Value>
+    let tokens = line.split(" ")
+    let name_parts: Vec<str> = []
+    let val_parts: Vec<str> = []
+    let mode: u8 = 0 // 1 = name, 2 = value
+    for i in 1..tokens.len() {
+        let tok = tokens[i]
+        if tok.len() == 0 { continue }
+        if tok == "name" {
+            mode = 1
+        } else if tok == "value" {
+            mode = 2
+        } else if mode == 1 {
+            name_parts.push(tok.clone())
+        } else if mode == 2 {
+            val_parts.push(tok.clone())
+        }
+    }
+    let name = std.text.join(name_parts, " ")
+    let val = std.text.join(val_parts, " ")
+
+    if name == "Threads" {
+        if (try std.num.parse_u64(val)).ok() is .Some(n) {
+            engine.threads = if n < 1 { 1 } else if n > 16 { 16 } else { n }
+        }
+    } else if name == "Hash" {
+        if (try std.num.parse_u64(val)).ok() is .Some(mb) {
+            engine.resize_tt_mb(mb)
+        }
+    } else if name == "UseNNUE" {
+        engine.use_nnue = (val == "true" || val == "1")
+    } else if name == "EvalFile" {
+        if val.len() > 0 && val != "<empty>" {
+            let loaded: Option<NnueWeights> = try NnueWeights.from_file(val)
+            match loaded {
+                .Some(w) => {
+                    engine.nnue = w
+                    engine.use_nnue = true
+                    uci_println("info string loaded NNUE weights from $val")?
+                }
+                .None => {
+                    uci_println("info string failed to load NNUE weights from $val")?
+                }
+            }
+        }
+    }
+}
+
+priv fn run_uci_go(line: str, mut engine: Engine, mut pos: Position, z: Zobrist) needs { std.sys.Stdio, std.sys.Threads, std.sys.Clock } fails { std.sys.IoError } {
+    let tokens = line.split(" ")
+    let depth: i32 = 12
+    let max_nodes: u64 = 0
+    let wtime: u64 = 0
+    let btime: u64 = 0
+    let winc: u64 = 0
+    let binc: u64 = 0
+    let movetime: u64 = 0
+    let explicit_depth = false
+
+    let i: u64 = 1
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok == "depth" && i + 1 < tokens.len() {
+            if (try std.num.parse_u64(tokens[i + 1])).ok() is .Some(d) {
+                depth = if d < 1 { 1 } else if d > 24 { 24 } else { d.to_i32() }
+                explicit_depth = true
+            }
+            i += 2
+        } else if tok == "nodes" && i + 1 < tokens.len() {
+            if (try std.num.parse_u64(tokens[i + 1])).ok() is .Some(n) {
+                max_nodes = n
+                if !explicit_depth { depth = 18 }
+            }
+            i += 2
+        } else if tok == "movetime" && i + 1 < tokens.len() {
+            if (try std.num.parse_u64(tokens[i + 1])).ok() is .Some(ms) { movetime = ms }
+            i += 2
+        } else if tok == "wtime" && i + 1 < tokens.len() {
+            if (try std.num.parse_u64(tokens[i + 1])).ok() is .Some(ms) { wtime = ms }
+            i += 2
+        } else if tok == "btime" && i + 1 < tokens.len() {
+            if (try std.num.parse_u64(tokens[i + 1])).ok() is .Some(ms) { btime = ms }
+            i += 2
+        } else if tok == "winc" && i + 1 < tokens.len() {
+            if (try std.num.parse_u64(tokens[i + 1])).ok() is .Some(ms) { winc = ms }
+            i += 2
+        } else if tok == "binc" && i + 1 < tokens.len() {
+            if (try std.num.parse_u64(tokens[i + 1])).ok() is .Some(ms) { binc = ms }
+            i += 2
+        } else if tok == "infinite" {
+            depth = 14
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    let max_time_ms: u64 = 0
+    if !explicit_depth && max_nodes == 0 {
+        if movetime > 0 {
+            max_time_ms = movetime
+        } else {
+            let my_time = if pos.side == WHITE { wtime } else { btime }
+            let my_inc = if pos.side == WHITE { winc } else { binc }
+            if my_time > 0 {
+                let budget = my_time / 25 + (my_inc * 3) / 4
+                let cap = if my_time > 100 { my_time - 50 } else { my_time }
+                max_time_ms = if budget < 20 { 20 } else if budget > cap { cap } else { budget }
+            }
+        }
+    }
+
+    let best_move: u32 = 0
+    let best_score: i32 = 0
+    let completed_depth: i32 = 0
+    let total_nodes: u64 = 0
+    if engine.threads <= 1 {
+        engine.nodes = 0
+        engine.clear_heuristics()
+        let start_ns = if max_time_ms > 0 { std.sys.Clock.now() } else { 0 }
+        let hard_stop_ns = if max_time_ms > 0 { start_ns + max_time_ms * 1000000 } else { 0 }
+        for d in 1..=depth {
+            let r = engine.search_depth(mut pos, z, d, best_score, max_nodes, start_ns, hard_stop_ns)
+            if engine.aborted { break }
+            if r.best_move != 0 { best_move = r.best_move }
+            best_score = r.score
+            completed_depth = d
+            total_nodes = r.nodes
+            uci_println("info depth ${d} score ${uci_format_score(r.score)} nodes ${r.nodes} pv ${uci_format_pv(r.pv)}")?
+            if r.score > MATE_THRESHOLD || r.score < (0 - MATE_THRESHOLD) { break }
+            if max_time_ms > 0 {
+                let elapsed = std.sys.Clock.now() - start_ns
+                if elapsed * 100 >= max_time_ms * 55000000 { break }
+            }
+        }
+        if best_move == 0 {
+            let legal = pos.gen_legal_moves(z)
+            if legal.len() > 0 { best_move = legal[0] }
+        }
+        if completed_depth == 0 {
+            uci_println("info depth 1 score ${uci_format_score(best_score)} nodes $total_nodes pv ${move_to_uci(best_move)}")?
+        }
+    } else {
+        let res = engine.search_timed(mut pos, z, depth, max_nodes, max_time_ms)
+        best_move = res.best_move
+        best_score = res.score
+        completed_depth = if res.depth > 0 { res.depth } else { 1 }
+        total_nodes = res.nodes
+        uci_println("info depth $completed_depth score ${uci_format_score(best_score)} nodes $total_nodes pv ${uci_format_pv(res.pv)}")?
+    }
+    uci_println("bestmove ${move_to_uci(best_move)}")?
+}
+
+@overflow(wrap)
+priv fn selfplay_rand(mut seed: u64) -> u64 {
+    let s = seed + 0x9E3779B97F4A7C15
+    let z = s
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z = z ^ (z >> 31)
+    seed = s
+    z
+}
+
+priv fn run_selfplay_export(line: str, mut engine: Engine, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.sys.Clock } fails { std.sys.IoError } {
+    // Format: selfplay <games> <depth> <out_path>
+    let tokens = line.split(" ")
+    if tokens.len() < 4 {
+        uci_println("info string usage: selfplay <games> <depth> <out_path>")?
+        return
+    }
+    let games = (try std.num.parse_u64(tokens[1])).ok() ?? 10
+    let depth_u = (try std.num.parse_u64(tokens[2])).ok() ?? 2
+    let depth: i32 = if depth_u < 1 { 1 } else if depth_u > 6 { 6 } else { depth_u.to_i32() }
+    let out_path = tokens[3]
+
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let seed: u64 = 0x123456789ABCDEF0
+    let saved_threads = engine.threads
+    engine.threads = 1
+    let total_pos: u64 = 0
+
+    for _ in 0..games {
+        let p_opt: Option<Position> = try Position.from_fen(START_FEN, z)
+        let .Some(p) = p_opt else { continue }
+        // Random opening diversification (4-6 plies)
+        let opens = 4 + (selfplay_rand(mut seed) % 3)
+        for _ in 0..opens {
+            let legal = p.gen_legal_moves(z)
+            if legal.len() == 0 { break }
+            let pick = selfplay_rand(mut seed) % legal.len()
+            p.make_move(z, legal[pick])
+        }
+        for _ in 0..60u64 {
+            let legal = p.gen_legal_moves(z)
+            if legal.len() == 0 || p.is_fifty_move_draw() || p.is_repetition(3) || p.is_insufficient_material() {
+                break
+            }
+            let r = engine.search_timed(mut p, z, depth, 0, 0)
+            if r.score > (0 - MATE_THRESHOLD) && r.score < MATE_THRESHOLD {
+                let fen = p.to_fen()
+                buf.push_str("$fen|${r.score}\n")
+                total_pos += 1
+            }
+            if r.best_move == 0 { break }
+            p.make_move(z, r.best_move)
+        }
+    }
+    engine.threads = saved_threads
+    let _ = try std.sys.Fs.write(out_path, buf.into_vec())
+    uci_println("info string selfplay wrote $total_pos positions to $out_path")?
+}
+
+pub fn run_uci_loop(
+    mut engine: Engine,
+    mut pos: Position,
+    z: Zobrist,
+    mut in_buf: std.bytes.Bytes,
+    mut in_pos: Vec<u64>,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.sys.Clock } fails { std.sys.IoError } {
+    uci_println("id name Blood Chess 0.3")?
+    uci_println("id author Blood Chess")?
+    uci_println("option name Hash type spin default 6 min 1 max 256")?
+    uci_println("option name Threads type spin default 1 min 1 max 16")?
+    uci_println("option name UseNNUE type check default false")?
+    uci_println("option name EvalFile type string default <empty>")?
+    uci_println("uciok")?
+
+    loop {
+        let line_opt = read_line(mut in_buf, mut in_pos)?
+        let .Some(raw_line) = line_opt else { break }
+        let line = raw_line.trim()
+        if line.len() == 0 { continue }
+
+        if line == "quit" {
+            break
+        } else if line == "isready" {
+            uci_println("readyok")?
+        } else if line == "ucinewgame" {
+            engine.clear_tt()
+            engine.clear_heuristics()
+            let next = try Position.from_fen(START_FEN, z)
+            if next is .Ok(np) { pos = np }
+        } else if line.starts_with("setoption ") {
+            apply_uci_option(line, mut engine)?
+        } else if line.starts_with("position ") {
+            apply_uci_position(line, z, mut pos)
+        } else if line.starts_with("selfplay ") {
+            run_selfplay_export(line, mut engine, z)?
+        } else if line.starts_with("go") {
+            run_uci_go(line, mut engine, mut pos, z)?
+        } else if line == "stop" {
+            engine.aborted = true
+        }
+    }
+}

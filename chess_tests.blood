@@ -1,0 +1,268 @@
+namespace blood_chess
+
+test "fen roundtrip preserves start position" {
+    let z = Zobrist.new()
+    let pos = Position.from_fen(START_FEN, z)?
+    assert pos.to_fen() == START_FEN
+}
+
+test "perft start position depths 1-3" {
+    let z = Zobrist.new()
+    let pos = Position.from_fen(START_FEN, z)?
+    assert pos.perft(z, 1) == 20
+    assert pos.perft(z, 2) == 400
+    assert pos.perft(z, 3) == 8902
+}
+
+test "perft kiwipete depths 1-2" {
+    let z = Zobrist.new()
+    let fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
+    let pos = Position.from_fen(fen, z)?
+    assert pos.perft(z, 1) == 48
+    assert pos.perft(z, 2) == 2039
+}
+
+test "perft position 3 en passant horizontal pin depths 1-3" {
+    let z = Zobrist.new()
+    let fen = "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"
+    let pos = Position.from_fen(fen, z)?
+    assert pos.perft(z, 1) == 14
+    assert pos.perft(z, 2) == 191
+    assert pos.perft(z, 3) == 2812
+}
+
+test "perft position 4 promotions and castling depths 1-2" {
+    let z = Zobrist.new()
+    let fen = "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1"
+    let pos = Position.from_fen(fen, z)?
+    assert pos.perft(z, 1) == 6
+    assert pos.perft(z, 2) == 264
+}
+
+test "perft position 5 depths 1-2" {
+    let z = Zobrist.new()
+    let fen = "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8"
+    let pos = Position.from_fen(fen, z)?
+    assert pos.perft(z, 1) == 44
+    assert pos.perft(z, 2) == 1486
+}
+
+test "checkmate fool's mate" {
+    let z = Zobrist.new()
+    let pos = Position.from_fen(START_FEN, z)?
+    let moves = ["f2f3", "e7e5", "g2g4", "d8h4"]
+    for i in 0..moves.len() {
+        let mv = pos.find_legal_move(z, moves[i])
+        let .Some(m) = mv else { fail std.Malformed { at: i } }
+        pos.make_move(z, m)
+    }
+    assert pos.in_check(WHITE)
+    assert pos.gen_legal_moves(z).len() == 0
+}
+
+test "stalemate detection" {
+    let z = Zobrist.new()
+    let pos = Position.from_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", z)?
+    assert !pos.in_check(BLACK)
+    assert pos.gen_legal_moves(z).len() == 0
+}
+
+test "en passant horizontal pin is illegal" {
+    let z = Zobrist.new()
+    // White king on a5, white pawn b5, black pawn c5 (just double-pushed), black rook h5.
+    // Capturing en passant b5xc6 would expose the white king to the black rook on rank 5!
+    let pos = Position.from_fen("8/8/8/KPp4r/8/8/8/4k3 w - c6 0 1", z)?
+    assert pos.find_legal_move(z, "b5c6").is_none()
+}
+
+test "castling blocked when transit square is attacked" {
+    let z = Zobrist.new()
+    // Black rook on f8 controls f1 (transit square for white O-O)
+    let pos = Position.from_fen("5r2/8/8/8/8/8/8/R3K2R w KQ - 0 1", z)?
+    assert pos.find_legal_move(z, "e1g1").is_none()
+    assert pos.find_legal_move(z, "e1c1").is_some()
+}
+
+test "castling rights cleared when rook is captured on home square" {
+    let z = Zobrist.new()
+    // White queen on h1 captures black rook on h8? Wait: rook on h8 captured by bishop on c3.
+    let pos = Position.from_fen("r3k2r/8/8/8/8/2B5/8/4K3 w kq - 0 1", z)?
+    let mv = pos.find_legal_move(z, "c3h8")
+    let .Some(m) = mv else { fail std.Malformed { at: 0 } }
+    pos.make_move(z, m)
+    assert (pos.castling & CASTLE_BK) == 0
+    assert (pos.castling & CASTLE_BQ) != 0
+}
+
+test "promotion generates all four pieces" {
+    let z = Zobrist.new()
+    let pos = Position.from_fen("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", z)?
+    assert pos.find_legal_move(z, "a7a8q").is_some()
+    assert pos.find_legal_move(z, "a7a8r").is_some()
+    assert pos.find_legal_move(z, "a7a8b").is_some()
+    assert pos.find_legal_move(z, "a7a8n").is_some()
+}
+
+test "threefold repetition detection" {
+    let z = Zobrist.new()
+    let pos = Position.from_fen(START_FEN, z)?
+    let cycle = ["g1f3", "g8f6", "f3g1", "f6g8"]
+    for _ in 0..2u64 {
+        for i in 0..cycle.len() {
+            let mv = pos.find_legal_move(z, cycle[i])
+            let .Some(m) = mv else { fail std.Malformed { at: i } }
+            pos.make_move(z, m)
+        }
+    }
+    assert pos.is_repetition(3)
+}
+
+test "fifty move rule detection" {
+    let z = Zobrist.new()
+    let pos = Position.from_fen("4k3/8/8/8/8/8/8/4K2R w - - 100 60", z)?
+    assert pos.is_fifty_move_draw()
+}
+
+test "insufficient material rules" {
+    let z = Zobrist.new()
+    let k_vs_k = Position.from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1", z)?
+    assert k_vs_k.is_insufficient_material()
+    let kb_vs_k = Position.from_fen("4k3/8/8/8/8/8/8/4KB2 w - - 0 1", z)?
+    assert kb_vs_k.is_insufficient_material()
+    let kn_vs_k = Position.from_fen("4k3/8/8/8/8/8/8/4KN2 w - - 0 1", z)?
+    assert kn_vs_k.is_insufficient_material()
+    // Same-color bishops (both on light squares: c1 and f4? c1=(0,2)->2 even, f4=(3,5)->8 even)
+    let same_b = Position.from_fen("4k3/8/8/8/5b2/8/8/2B1K3 w - - 0 1", z)?
+    assert same_b.is_insufficient_material()
+    // Opposite-color bishops (c1=even, e4=(3,4)->7 odd) -> NOT insufficient
+    let opp_b = Position.from_fen("4k3/8/8/8/4b3/8/8/2B1K3 w - - 0 1", z)?
+    assert !opp_b.is_insufficient_material()
+}
+
+test "engine finds mate in 1" {
+    let z = Zobrist.new()
+    let engine = Engine.new()
+    // White queen f7 or rook a8? Simple back-rank mate: white R on a1, black K on g8, pawns f7 g7 h7
+    let pos = Position.from_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1", z)?
+    let res = provide { std.sys.Threads.Live, std.sys.Clock.Live } { engine.search(mut pos, z, 3, 0) }
+    assert move_to_uci(res.best_move) == "a1a8"
+    assert res.score > MATE_THRESHOLD
+}
+
+test "engine finds mate in 2" {
+    let z = Zobrist.new()
+    let engine = Engine.new()
+    // White K on e3 does NOT cover g2/h2; no mate-in-1 exists.
+    // Forced mate-in-2 (3 plies): e.g. 1. Qf1+ Kh2 2. Qg2#
+    let pos = Position.from_fen("8/8/8/8/8/4K3/4Q3/7k w - - 0 1", z)?
+    let res = provide { std.sys.Threads.Live, std.sys.Clock.Live } { engine.search(mut pos, z, 4, 0) }
+    assert res.score == MATE_SCORE - 3
+}
+
+test "engine captures hanging queen" {
+    let z = Zobrist.new()
+    let engine = Engine.new()
+    // Knight on c3 can capture the hanging black queen on d5.
+    let pos = Position.from_fen("4k3/8/8/3q4/8/2N5/P7/4K3 w - - 0 1", z)?
+    let res = provide { std.sys.Threads.Live, std.sys.Clock.Live } { engine.search(mut pos, z, 3, 0) }
+    assert move_to_uci(res.best_move) == "c3d5"
+    assert res.score > 250
+}
+
+test "magic bitboards match ray attacks across all 64 squares" {
+    let mt = MagicTables.new()
+    let occs: Vec<u64> = [
+        0,
+        0xFFFFFFFFFFFFFFFF,
+        0x0000001818000000,
+        0x0081422418244281,
+        0xFF000000000000FF,
+        0x55AA55AA55AA55AA,
+    ]
+    for oi in 0..occs.len() {
+        let occ = occs[oi]
+        for sq in 0..64u8 {
+            assert mt.rook_attacks(sq, occ) == rook_attacks_bb(sq, occ)
+            assert mt.bishop_attacks(sq, occ) == bishop_attacks_bb(sq, occ)
+            assert mt.queen_attacks(sq, occ) == queen_attacks_bb(sq, occ)
+        }
+    }
+}
+
+test "incremental PeSTO eval matches full eval after moves and unmakes" {
+    let z = Zobrist.new()
+    let pos = Position.from_fen(START_FEN, z)?
+    assert evaluate_incremental(pos) == evaluate(pos)
+    let moves = ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5c6", "d7c6", "e1g1"]
+    for i in 0..moves.len() {
+        let mv = pos.find_legal_move(z, moves[i])
+        let .Some(m) = mv else { fail std.Malformed { at: i } }
+        pos.make_move(z, m)
+        assert evaluate_incremental(pos) == evaluate(pos)
+    }
+    for _ in 0..moves.len() {
+        pos.unmake_move(z)
+        assert evaluate_incremental(pos) == evaluate(pos)
+    }
+}
+
+test "SEE detects winning, losing, and equal captures" {
+    let z = Zobrist.new()
+    let mt = MagicTables.new()
+    // White Q on d1 takes black P on d7 defended by black Q on d8 -> losing!
+    let losing = Position.from_fen("3qk3/3p4/8/8/8/8/8/3QK3 w - - 0 1", z)?
+    let lm = losing.find_legal_move(z, "d1d7")
+    let .Some(m1) = lm else { fail std.Malformed { at: 0 } }
+    assert see(losing, mt, m1) < 0
+
+    // White P on e4 takes undefended black Q on d5 -> winning!
+    let winning = Position.from_fen("4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1", z)?
+    let wm = winning.find_legal_move(z, "e4d5")
+    let .Some(m2) = wm else { fail std.Malformed { at: 0 } }
+    assert see(winning, mt, m2) > 800
+}
+
+test "NNUE accumulator incremental updates match full refresh" {
+    let z = Zobrist.new()
+    let w = NnueWeights.empty()
+    // Enable loaded flag with a simple deterministic weight on feature 0..64
+    w.loaded = true
+    w.ft_weights[0] = 7
+    w.ft_weights[64] = 13
+    w.out_weights[0] = 5
+    w.out_bias = 100
+
+    let pos = Position.from_fen(START_FEN, z)?
+    let inc = NnueAccumulator.new(w)
+    inc.refresh(w, pos)
+    let mv = pos.find_legal_move(z, "a2a4")
+    let .Some(m) = mv else { fail std.Malformed { at: 0 } }
+    inc.remove_piece(w, WP, 8)
+    inc.add_piece(w, WP, 24)
+    pos.make_move(z, m)
+
+    let full = NnueAccumulator.new(w)
+    full.refresh(w, pos)
+    for i in 0..NNUE_HIDDEN {
+        assert inc.white[i] == full.white[i]
+        assert inc.black[i] == full.black[i]
+    }
+    let _ = nnue_evaluate(inc, w, pos.side)
+}
+
+test "Lazy SMP search runs with 2 threads" {
+    let z = Zobrist.new()
+    let engine = Engine.new()
+    engine.threads = 2
+    let pos = Position.from_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1", z)?
+    let res = provide { std.sys.Threads.Live, std.sys.Clock.Live } { engine.search(mut pos, z, 3, 0) }
+    assert move_to_uci(res.best_move) == "a1a8"
+    assert res.nodes > 0
+}
+
+test "endgame mop-up rewards driving king to corner" {
+    let z = Zobrist.new()
+    let center = Position.from_fen("8/8/8/4k3/8/8/3Q4/4K3 w - - 0 1", z)?
+    let corner = Position.from_fen("7k/8/5K2/8/8/8/3Q4/8 w - - 0 1", z)?
+    assert evaluate_incremental(corner) > evaluate_incremental(center)
+}

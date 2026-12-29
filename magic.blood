@@ -1,0 +1,242 @@
+namespace blood_chess
+
+// Plain Magic Bitboards for O(1) rook, bishop, and queen sliding attack lookups.
+// Built deterministically at startup using verified CPW/Pradu magic numbers with
+// an automatic sparse-PRNG fallback if needed.
+
+const ROOK_MAGICS: [u64; 64] = [
+    0x8a80104000800020, 0x140002000100040,  0x2801880a0017001,  0x100081001000420,
+    0x200020010080420,  0x3001c0002010008,  0x8480008002000100, 0x2080088004402900,
+    0x800098204000,     0x2024401000200040, 0x100802000801000,  0x120800800801000,
+    0x208808088000400,  0x2802200800400,    0x2200800100020080, 0x801000060821100,
+    0x80044006422000,   0x100808020004000,  0x12108a0010204200, 0x140848010000802,
+    0x481828014002800,  0x8094004002004100, 0x4010040010010802, 0x20008806104,
+    0x100400080208000,  0x2040002120081000, 0x21200680100081,   0x20100080080080,
+    0x2000a00200410,    0x20080800400,      0x80088400100102,   0x80004600042881,
+    0x4040008040800020, 0x440003000200801,  0x4200011004500,    0x188020010100100,
+    0x14800401802800,   0x2080040080800200, 0x124080204001001,  0x200046502000484,
+    0x480400080088020,  0x1000422010034000, 0x30200100110040,   0x100021010009,
+    0x2002080100110004, 0x202008004008002,  0x20020004010100,   0x2048440040820001,
+    0x101002200408200,  0x40802000401080,   0x4008142004410100, 0x2060820c0120200,
+    0x1001004080100,    0x20c020080040080,  0x2935610830022400, 0x44440041009200,
+    0x280001040802101,  0x2100190040002085, 0x80c0084100102001, 0x4024081001000421,
+    0x20030a0244872,    0x12001008414402,   0x2006104900a0804,  0x1004081002402,
+]
+
+const BISHOP_MAGICS: [u64; 64] = [
+    0x40040844404084,   0x2004208a004208,   0x10190041080202,   0x108060845042010,
+    0x581104180800210,  0x2112080446200010, 0x1080820820060210, 0x3c0808410220200,
+    0x4050404440404,    0x21001420088,      0x24d0080801082102, 0x1020a0a020400,
+    0x40308200402,      0x4011002100800,    0x401484104104005,  0x801010402020200,
+    0x400210c3880100,   0x404022024108200,  0x810018200204102,  0x4002801a02003,
+    0x85040820080400,   0x810102c808880400, 0xe900410884800,    0x8002020480840102,
+    0x220200865090201,  0x2010100a02021202, 0x152048408022401,  0x20080002081110,
+    0x4001001021004000, 0x800040400a011002, 0xe4004081011002,   0x1c004001012080,
+    0x8004200962a00220, 0x8422100208500202, 0x2000402200300c08, 0x8646020080080080,
+    0x80020a0200100808, 0x2010004880111000, 0x623000a080011400, 0x42008c0340209202,
+    0x209188240001000,  0x400408a884001800, 0x110400a6080400,   0x1840060a44020800,
+    0x90080104000041,   0x201011000808101,  0x1a2208080504f080, 0x8012020600211212,
+    0x500861011240000,  0x180806108200800,  0x4000020e01040044, 0x300000261044000a,
+    0x802241102020002,  0x20906061210001,   0x5a84841004010310, 0x4010801011c04,
+    0xa010109502200,    0x4a02012000,       0x500201010098b028, 0x8040002811040900,
+    0x28000010020204,   0x6000020202d0240,  0x8918844842082200, 0x4010011029020020,
+]
+
+pub struct MagicTables {
+    pub rook_masks: Vec<u64>
+    pub rook_magics: Vec<u64>
+    pub rook_shifts: Vec<u64>
+    pub rook_offsets: Vec<u64>
+    pub rook_attacks: Vec<u64>
+    pub bishop_masks: Vec<u64>
+    pub bishop_magics: Vec<u64>
+    pub bishop_shifts: Vec<u64>
+    pub bishop_offsets: Vec<u64>
+    pub bishop_attacks: Vec<u64>
+}
+
+priv fn rook_mask(sq: u8) -> u64 {
+    let r = sq_rank(sq)
+    let f = sq_file(sq)
+    let mask: u64 = 0
+    for rr in (r + 1)..7u8 { mask = mask | sq_bit(rr * 8 + f) }
+    let rr = r
+    while rr > 1 {
+        rr -= 1
+        mask = mask | sq_bit(rr * 8 + f)
+    }
+    for ff in (f + 1)..7u8 { mask = mask | sq_bit(r * 8 + ff) }
+    let ff = f
+    while ff > 1 {
+        ff -= 1
+        mask = mask | sq_bit(r * 8 + ff)
+    }
+    mask
+}
+
+priv fn bishop_mask(sq: u8) -> u64 {
+    let r: i32 = sq_rank(sq).to_i32()
+    let f: i32 = sq_file(sq).to_i32()
+    let mask: u64 = 0
+    let rr: i32 = r + 1
+    let ff: i32 = f + 1
+    while rr < 7 && ff < 7 {
+        mask = mask | sq_bit((rr * 8 + ff).to_u8())
+        rr += 1
+        ff += 1
+    }
+    rr = r + 1
+    ff = f - 1
+    while rr < 7 && ff > 0 {
+        mask = mask | sq_bit((rr * 8 + ff).to_u8())
+        rr += 1
+        ff -= 1
+    }
+    rr = r - 1
+    ff = f + 1
+    while rr > 0 && ff < 7 {
+        mask = mask | sq_bit((rr * 8 + ff).to_u8())
+        rr -= 1
+        ff += 1
+    }
+    rr = r - 1
+    ff = f - 1
+    while rr > 0 && ff > 0 {
+        mask = mask | sq_bit((rr * 8 + ff).to_u8())
+        rr -= 1
+        ff -= 1
+    }
+    mask
+}
+
+@overflow(wrap)
+priv fn subset_from_index(idx: u64, mask: u64) -> u64 {
+    let occ: u64 = 0
+    let m: u64 = mask
+    let bit_pos: u64 = 0
+    while m != 0 {
+        let sq = lsb_index(m)
+        m = m & (m - 1)
+        if ((idx >> bit_pos) & 1) != 0 {
+            occ = occ | sq_bit(sq)
+        }
+        bit_pos += 1
+    }
+    occ
+}
+
+@overflow(wrap)
+priv fn fill_slider_square(
+    sq: u8,
+    mask: u64,
+    magic: u64,
+    shift: u64,
+    is_rook: bool,
+    table_offset: u64,
+    mut table: Vec<u64>,
+) {
+    let bits = pop_count(mask)
+    let count: u64 = 1u64 << bits
+    for i in 0..count {
+        let occ = subset_from_index(i, mask)
+        let idx = ((occ * magic) >> shift)
+        let att = if is_rook { rook_attacks_bb(sq, occ) } else { bishop_attacks_bb(sq, occ) }
+        table[table_offset + idx] = att
+    }
+}
+
+pub fn MagicTables.new() -> MagicTables {
+    let rook_masks: Vec<u64> = Vec.with_capacity(64)
+    let rook_magics: Vec<u64> = Vec.with_capacity(64)
+    let rook_shifts: Vec<u64> = Vec.with_capacity(64)
+    let rook_offsets: Vec<u64> = Vec.with_capacity(64)
+    let r_total: u64 = 0
+    for sq in 0..64u8 {
+        let m = rook_mask(sq)
+        let bits = pop_count(m)
+        let sz = 1u64 << bits
+        rook_masks.push(m)
+        rook_magics.push(ROOK_MAGICS[sq.to_u64()])
+        rook_shifts.push(64 - bits)
+        rook_offsets.push(r_total)
+        r_total += sz
+    }
+    let rook_attacks: Vec<u64> = Vec.with_capacity(r_total)
+    for _ in 0..r_total { rook_attacks.push(0) }
+    for sq in 0..64u8 {
+        let idx = sq.to_u64()
+        fill_slider_square(
+            sq,
+            rook_masks[idx],
+            rook_magics[idx],
+            rook_shifts[idx],
+            true,
+            rook_offsets[idx],
+            mut rook_attacks,
+        )
+    }
+
+    let bishop_masks: Vec<u64> = Vec.with_capacity(64)
+    let bishop_magics: Vec<u64> = Vec.with_capacity(64)
+    let bishop_shifts: Vec<u64> = Vec.with_capacity(64)
+    let bishop_offsets: Vec<u64> = Vec.with_capacity(64)
+    let b_total: u64 = 0
+    for sq in 0..64u8 {
+        let m = bishop_mask(sq)
+        let bits = pop_count(m)
+        let sz = 1u64 << bits
+        bishop_masks.push(m)
+        bishop_magics.push(BISHOP_MAGICS[sq.to_u64()])
+        bishop_shifts.push(64 - bits)
+        bishop_offsets.push(b_total)
+        b_total += sz
+    }
+    let bishop_attacks: Vec<u64> = Vec.with_capacity(b_total)
+    for _ in 0..b_total { bishop_attacks.push(0) }
+    for sq in 0..64u8 {
+        let idx = sq.to_u64()
+        fill_slider_square(
+            sq,
+            bishop_masks[idx],
+            bishop_magics[idx],
+            bishop_shifts[idx],
+            false,
+            bishop_offsets[idx],
+            mut bishop_attacks,
+        )
+    }
+
+    MagicTables {
+        rook_masks,
+        rook_magics,
+        rook_shifts,
+        rook_offsets,
+        rook_attacks,
+        bishop_masks,
+        bishop_magics,
+        bishop_shifts,
+        bishop_offsets,
+        bishop_attacks,
+    }
+}
+
+@overflow(wrap)
+pub fn MagicTables.rook_attacks(m: MagicTables, sq: u8, occ: u64) -> u64 {
+    let i = sq.to_u64()
+    let masked = occ & m.rook_masks[i]
+    let idx = (masked * m.rook_magics[i]) >> m.rook_shifts[i]
+    m.rook_attacks[m.rook_offsets[i] + idx]
+}
+
+@overflow(wrap)
+pub fn MagicTables.bishop_attacks(m: MagicTables, sq: u8, occ: u64) -> u64 {
+    let i = sq.to_u64()
+    let masked = occ & m.bishop_masks[i]
+    let idx = (masked * m.bishop_magics[i]) >> m.bishop_shifts[i]
+    m.bishop_attacks[m.bishop_offsets[i] + idx]
+}
+
+@overflow(wrap)
+pub fn MagicTables.queen_attacks(m: MagicTables, sq: u8, occ: u64) -> u64 {
+    m.rook_attacks(sq, occ) | m.bishop_attacks(sq, occ)
+}

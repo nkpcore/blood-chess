@@ -1,0 +1,1008 @@
+namespace blood_chess
+
+pub const START_FEN: str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+@derive(Copy)
+pub struct Undo {
+    pub mv: u32
+    pub captured: u8
+    pub castling: u8
+    pub ep_square: u8
+    pub halfmove: u32
+    pub hash: u64
+}
+
+pub struct Position {
+    pub bb: Vec<u64>       // 12 bitboards
+    pub occ: Vec<u64>      // 3: white, black, all
+    pub mailbox: Vec<u8>   // 64: piece index or EMPTY (12)
+    pub side: u8           // WHITE=0, BLACK=1
+    pub castling: u8       // CASTLE_* mask
+    pub ep_square: u8      // 0..63 or NO_SQ (64)
+    pub halfmove: u32
+    pub fullmove: u32
+    pub hash: u64
+    pub mg_white: i32      // incremental PeSTO accumulators
+    pub mg_black: i32
+    pub eg_white: i32
+    pub eg_black: i32
+    pub phase: i32
+    pub history: Vec<u64>
+    pub undos: Vec<Undo>
+}
+
+pub fn Position.empty() -> Position {
+    let bb: Vec<u64> = Vec.with_capacity(12)
+    for _ in 0..12u64 { bb.push(0) }
+    let occ: Vec<u64> = Vec.with_capacity(3)
+    for _ in 0..3u64 { occ.push(0) }
+    let mailbox: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0..64u64 { mailbox.push(EMPTY) }
+    let history: Vec<u64> = Vec.with_capacity(256)
+    let undos: Vec<Undo> = Vec.with_capacity(256)
+    Position {
+        bb,
+        occ,
+        mailbox,
+        side: WHITE,
+        castling: 0,
+        ep_square: NO_SQ,
+        halfmove: 0,
+        fullmove: 1,
+        hash: 0,
+        mg_white: 0,
+        mg_black: 0,
+        eg_white: 0,
+        eg_black: 0,
+        phase: 0,
+        history,
+        undos,
+    }
+}
+
+fn castle_mask_for_sq(sq: u8) -> u8 {
+    match sq {
+        0 => 13,  // a1: clear WQ (2) -> ~2 & 15 = 13
+        4 => 12,  // e1: clear WK|WQ (3) -> 12
+        7 => 14,  // h1: clear WK (1) -> 14
+        56 => 7,  // a8: clear BQ (8) -> 7
+        60 => 3,  // e8: clear BK|BQ (12) -> 3
+        63 => 11, // h8: clear BK (4) -> 11
+        _ => 15,
+    }
+}
+
+pub fn Position.put_piece(mut p: Position, z: Zobrist, piece: u8, sq: u8) {
+    let bit = sq_bit(sq)
+    let color = piece_color(piece)
+    p.bb[piece.to_u64()] = p.bb[piece.to_u64()] | bit
+    p.occ[color.to_u64()] = p.occ[color.to_u64()] | bit
+    p.occ[2] = p.occ[2] | bit
+    p.mailbox[sq.to_u64()] = piece
+    p.hash = p.hash ^ z.piece_key(piece, sq)
+    let mg = pesto_mg_entry(piece, sq)
+    let eg = pesto_eg_entry(piece, sq)
+    if color == WHITE {
+        p.mg_white += mg
+        p.eg_white += eg
+    } else {
+        p.mg_black += mg
+        p.eg_black += eg
+    }
+    p.phase += pesto_phase_inc(piece)
+}
+
+pub fn Position.remove_piece(mut p: Position, z: Zobrist, sq: u8) -> u8 {
+    let piece = p.mailbox[sq.to_u64()]
+    if piece == EMPTY { return EMPTY }
+    let bit = sq_bit(sq)
+    let color = piece_color(piece)
+    p.bb[piece.to_u64()] = p.bb[piece.to_u64()] & (0u64 ^ bit ^ 0xFFFFFFFFFFFFFFFF)
+    p.occ[color.to_u64()] = p.occ[color.to_u64()] & (0u64 ^ bit ^ 0xFFFFFFFFFFFFFFFF)
+    p.occ[2] = p.occ[2] & (0u64 ^ bit ^ 0xFFFFFFFFFFFFFFFF)
+    p.mailbox[sq.to_u64()] = EMPTY
+    p.hash = p.hash ^ z.piece_key(piece, sq)
+    let mg = pesto_mg_entry(piece, sq)
+    let eg = pesto_eg_entry(piece, sq)
+    if color == WHITE {
+        p.mg_white -= mg
+        p.eg_white -= eg
+    } else {
+        p.mg_black -= mg
+        p.eg_black -= eg
+    }
+    p.phase -= pesto_phase_inc(piece)
+    piece
+}
+
+pub fn Position.from_fen(fen: str, z: Zobrist) -> Position fails { std.Malformed } {
+    let trimmed = fen.trim()
+    let parts = trimmed.split(" ")
+    if parts.len() < 4 {
+        fail std.Malformed { at: 0 }
+    }
+    let pos = Position.empty()
+
+    // 1. Piece placement
+    let ranks = parts[0].split("/")
+    if ranks.len() != 8 {
+        fail std.Malformed { at: 0 }
+    }
+    for ri in 0..8u64 {
+        let rank_str = ranks[ri]
+        let rank: u8 = (7 - ri).to_u8()
+        let file: u8 = 0
+        for ci in 0..rank_str.len() {
+            let ch = rank_str.byte(ci)
+            if ch >= 49 && ch <= 56 {
+                file += (ch - 48)
+            } else {
+                let piece = char_to_piece(ch)
+                if piece == EMPTY || file >= 8 {
+                    fail std.Malformed { at: ci }
+                }
+                let sq = rank * 8 + file
+                pos.put_piece(z, piece, sq)
+                file += 1
+            }
+        }
+        if file != 8 {
+            fail std.Malformed { at: 0 }
+        }
+    }
+
+    // 2. Side to move
+    if parts[1] == "w" {
+        pos.side = WHITE
+    } else if parts[1] == "b" {
+        pos.side = BLACK
+        pos.hash = pos.hash ^ z.side
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+
+    // 3. Castling rights
+    let cstr = parts[2]
+    let c: u8 = 0
+    if cstr != "-" {
+        for ci in 0..cstr.len() {
+            let ch = cstr.byte(ci)
+            if ch == 75 { c = c | CASTLE_WK }      // K
+            else if ch == 81 { c = c | CASTLE_WQ } // Q
+            else if ch == 107 { c = c | CASTLE_BK }// k
+            else if ch == 113 { c = c | CASTLE_BQ }// q
+            else { fail std.Malformed { at: ci } }
+        }
+    }
+    pos.castling = c
+    pos.hash = pos.hash ^ z.castle_key(c)
+
+    // 4. En passant square
+    if parts[3] != "-" {
+        let ep = parse_sq(parts[3])
+        if ep == NO_SQ {
+            fail std.Malformed { at: 0 }
+        }
+        pos.ep_square = ep
+        pos.hash = pos.hash ^ z.ep_key(ep)
+    }
+
+    // 5. Halfmove clock (optional)
+    if parts.len() >= 5 {
+        let hm = (try std.num.parse_u64(parts[4])).ok() ?? 0
+        pos.halfmove = hm.to_u32()
+    }
+
+    // 6. Fullmove number (optional)
+    if parts.len() >= 6 {
+        let fm = (try std.num.parse_u64(parts[5])).ok() ?? 1
+        pos.fullmove = if fm == 0 { 1 } else { fm.to_u32() }
+    }
+
+    pos.history.push(pos.hash)
+    pos
+}
+
+pub fn Position.to_fen(p: Position) -> str {
+    let b = std.bytes.Bytes.with_capacity(96)
+    for ri in 0..8u64 {
+        let rank: u8 = (7 - ri).to_u8()
+        let empty_run: u8 = 0
+        for fi in 0..8u8 {
+            let sq = rank * 8 + fi
+            let pc = p.mailbox[sq.to_u64()]
+            if pc == EMPTY {
+                empty_run += 1
+            } else {
+                if empty_run > 0 {
+                    b.push_byte(48 + empty_run)
+                    empty_run = 0
+                }
+                b.push_byte(piece_to_char(pc))
+            }
+        }
+        if empty_run > 0 {
+            b.push_byte(48 + empty_run)
+        }
+        if ri < 7 {
+            b.push_byte(47) // '/'
+        }
+    }
+    b.push_byte(32)
+    b.push_byte(if p.side == WHITE { 119 } else { 98 }) // 'w' / 'b'
+    b.push_byte(32)
+    if p.castling == 0 {
+        b.push_byte(45) // '-'
+    } else {
+        if (p.castling & CASTLE_WK) != 0 { b.push_byte(75) }
+        if (p.castling & CASTLE_WQ) != 0 { b.push_byte(81) }
+        if (p.castling & CASTLE_BK) != 0 { b.push_byte(107) }
+        if (p.castling & CASTLE_BQ) != 0 { b.push_byte(113) }
+    }
+    b.push_byte(32)
+    if p.ep_square == NO_SQ {
+        b.push_byte(45)
+    } else {
+        b.push_str(sq_to_str(p.ep_square))
+    }
+    b.push_byte(32)
+    b.push_u64(p.halfmove.to_u64())
+    b.push_byte(32)
+    b.push_u64(p.fullmove.to_u64())
+    b.to_str() ?? ""
+}
+
+pub fn Position.king_sq(p: Position, color: u8) -> u8 {
+    let kbb = p.bb[make_piece(color, KING).to_u64()]
+    lsb_index(kbb)
+}
+
+pub fn Position.is_square_attacked(p: Position, sq: u8, by_color: u8) -> bool {
+    let all = p.occ[2]
+    // Pawns: a square is attacked by a `by_color` pawn if an opposite-color pawn attack from `sq` hits it.
+    let pawn_bb = p.bb[make_piece(by_color, PAWN).to_u64()]
+    if (pawn_attacks_bb(sq, other_color(by_color)) & pawn_bb) != 0 {
+        return true
+    }
+    // Knights
+    let knight_bb = p.bb[make_piece(by_color, KNIGHT).to_u64()]
+    if (knight_attacks_bb(sq) & knight_bb) != 0 {
+        return true
+    }
+    // King
+    let king_bb = p.bb[make_piece(by_color, KING).to_u64()]
+    if (king_attacks_bb(sq) & king_bb) != 0 {
+        return true
+    }
+    // Bishops & Queens
+    let diag = p.bb[make_piece(by_color, BISHOP).to_u64()]
+        | p.bb[make_piece(by_color, QUEEN).to_u64()]
+    if diag != 0 && (bishop_attacks_bb(sq, all) & diag) != 0 {
+        return true
+    }
+    // Rooks & Queens
+    let ortho = p.bb[make_piece(by_color, ROOK).to_u64()]
+        | p.bb[make_piece(by_color, QUEEN).to_u64()]
+    if ortho != 0 && (rook_attacks_bb(sq, all) & ortho) != 0 {
+        return true
+    }
+    false
+}
+
+pub fn Position.in_check(p: Position, color: u8) -> bool {
+    let ksq = p.king_sq(color)
+    if ksq == NO_SQ { return false }
+    p.is_square_attacked(ksq, other_color(color))
+}
+
+pub fn Position.is_square_attacked_magic(p: Position, mt: MagicTables, sq: u8, by_color: u8) -> bool {
+    let all = p.occ[2]
+    let pawn_bb = p.bb[make_piece(by_color, PAWN).to_u64()]
+    if (pawn_attacks_bb(sq, other_color(by_color)) & pawn_bb) != 0 {
+        return true
+    }
+    let knight_bb = p.bb[make_piece(by_color, KNIGHT).to_u64()]
+    if (knight_attacks_bb(sq) & knight_bb) != 0 {
+        return true
+    }
+    let king_bb = p.bb[make_piece(by_color, KING).to_u64()]
+    if (king_attacks_bb(sq) & king_bb) != 0 {
+        return true
+    }
+    let diag = p.bb[make_piece(by_color, BISHOP).to_u64()]
+        | p.bb[make_piece(by_color, QUEEN).to_u64()]
+    if diag != 0 && (mt.bishop_attacks(sq, all) & diag) != 0 {
+        return true
+    }
+    let ortho = p.bb[make_piece(by_color, ROOK).to_u64()]
+        | p.bb[make_piece(by_color, QUEEN).to_u64()]
+    if ortho != 0 && (mt.rook_attacks(sq, all) & ortho) != 0 {
+        return true
+    }
+    false
+}
+
+pub fn Position.in_check_magic(p: Position, mt: MagicTables, color: u8) -> bool {
+    let ksq = p.king_sq(color)
+    if ksq == NO_SQ { return false }
+    p.is_square_attacked_magic(mt, ksq, other_color(color))
+}
+
+pub fn Position.attackers_to_sq(p: Position, mt: MagicTables, sq: u8, occ: u64) -> u64 {
+    let wp = p.bb[WP.to_u64()]
+    let bp = p.bb[BP.to_u64()]
+    let n = p.bb[WN.to_u64()] | p.bb[BN.to_u64()]
+    let k = p.bb[WK.to_u64()] | p.bb[BK.to_u64()]
+    let bq = p.bb[WB.to_u64()] | p.bb[BB.to_u64()] | p.bb[WQ.to_u64()] | p.bb[BQ.to_u64()]
+    let rq = p.bb[WR.to_u64()] | p.bb[BR.to_u64()] | p.bb[WQ.to_u64()] | p.bb[BQ.to_u64()]
+    (pawn_attacks_bb(sq, BLACK) & wp)
+        | (pawn_attacks_bb(sq, WHITE) & bp)
+        | (knight_attacks_bb(sq) & n)
+        | (king_attacks_bb(sq) & k)
+        | (mt.bishop_attacks(sq, occ) & bq)
+        | (mt.rook_attacks(sq, occ) & rq)
+}
+
+@overflow(wrap)
+pub fn Position.gen_pseudo_moves_magic(p: Position, mt: MagicTables, captures_only: bool, mut out: Vec<u32>) {
+    let us = p.side
+    let them = other_color(us)
+    let us_occ = p.occ[us.to_u64()]
+    let them_occ = p.occ[them.to_u64()]
+    let all = p.occ[2]
+    let not_us = us_occ ^ 0xFFFFFFFFFFFFFFFF
+
+    let pawns = p.bb[make_piece(us, PAWN).to_u64()]
+    while pawns != 0 {
+        let from = lsb_index(pawns)
+        pawns = pawns & (pawns - 1)
+        let r = sq_rank(from)
+        if us == WHITE {
+            let one_up: u8 = from + 8
+            if one_up < 64 && (all & sq_bit(one_up)) == 0 {
+                if r == 6 {
+                    push_promotions(mut out, from, one_up)
+                } else if !captures_only {
+                    out.push(encode_move(from, one_up, 0, FLAG_NORMAL))
+                    if r == 1 {
+                        let two_up: u8 = from + 16
+                        if (all & sq_bit(two_up)) == 0 {
+                            out.push(encode_move(from, two_up, 0, FLAG_DOUBLE_PUSH))
+                        }
+                    }
+                }
+            }
+            let attacks = pawn_attacks_bb(from, WHITE) & them_occ
+            while attacks != 0 {
+                let to = lsb_index(attacks)
+                attacks = attacks & (attacks - 1)
+                if r == 6 { push_promotions(mut out, from, to) } else { out.push(encode_move(from, to, 0, FLAG_NORMAL)) }
+            }
+            if p.ep_square < 64 && (pawn_attacks_bb(from, WHITE) & sq_bit(p.ep_square)) != 0 {
+                out.push(encode_move(from, p.ep_square, 0, FLAG_EP))
+            }
+        } else {
+            let one_dn: u8 = from - 8
+            if from >= 8 && (all & sq_bit(one_dn)) == 0 {
+                if r == 1 {
+                    push_promotions(mut out, from, one_dn)
+                } else if !captures_only {
+                    out.push(encode_move(from, one_dn, 0, FLAG_NORMAL))
+                    if r == 6 {
+                        let two_dn: u8 = from - 16
+                        if (all & sq_bit(two_dn)) == 0 {
+                            out.push(encode_move(from, two_dn, 0, FLAG_DOUBLE_PUSH))
+                        }
+                    }
+                }
+            }
+            let attacks = pawn_attacks_bb(from, BLACK) & them_occ
+            while attacks != 0 {
+                let to = lsb_index(attacks)
+                attacks = attacks & (attacks - 1)
+                if r == 1 { push_promotions(mut out, from, to) } else { out.push(encode_move(from, to, 0, FLAG_NORMAL)) }
+            }
+            if p.ep_square < 64 && (pawn_attacks_bb(from, BLACK) & sq_bit(p.ep_square)) != 0 {
+                out.push(encode_move(from, p.ep_square, 0, FLAG_EP))
+            }
+        }
+    }
+
+    let target_mask = if captures_only { them_occ } else { not_us }
+
+    let knights = p.bb[make_piece(us, KNIGHT).to_u64()]
+    while knights != 0 {
+        let from = lsb_index(knights)
+        knights = knights & (knights - 1)
+        let att = knight_attacks_bb(from) & target_mask
+        while att != 0 {
+            let to = lsb_index(att)
+            att = att & (att - 1)
+            out.push(encode_move(from, to, 0, FLAG_NORMAL))
+        }
+    }
+
+    let bishops = p.bb[make_piece(us, BISHOP).to_u64()]
+    while bishops != 0 {
+        let from = lsb_index(bishops)
+        bishops = bishops & (bishops - 1)
+        let att = mt.bishop_attacks(from, all) & target_mask
+        while att != 0 {
+            let to = lsb_index(att)
+            att = att & (att - 1)
+            out.push(encode_move(from, to, 0, FLAG_NORMAL))
+        }
+    }
+
+    let rooks = p.bb[make_piece(us, ROOK).to_u64()]
+    while rooks != 0 {
+        let from = lsb_index(rooks)
+        rooks = rooks & (rooks - 1)
+        let att = mt.rook_attacks(from, all) & target_mask
+        while att != 0 {
+            let to = lsb_index(att)
+            att = att & (att - 1)
+            out.push(encode_move(from, to, 0, FLAG_NORMAL))
+        }
+    }
+
+    let queens = p.bb[make_piece(us, QUEEN).to_u64()]
+    while queens != 0 {
+        let from = lsb_index(queens)
+        queens = queens & (queens - 1)
+        let att = mt.queen_attacks(from, all) & target_mask
+        while att != 0 {
+            let to = lsb_index(att)
+            att = att & (att - 1)
+            out.push(encode_move(from, to, 0, FLAG_NORMAL))
+        }
+    }
+
+    let ksq = p.king_sq(us)
+    if ksq != NO_SQ {
+        let att = king_attacks_bb(ksq) & target_mask
+        while att != 0 {
+            let to = lsb_index(att)
+            att = att & (att - 1)
+            out.push(encode_move(ksq, to, 0, FLAG_NORMAL))
+        }
+        if !captures_only && !p.is_square_attacked_magic(mt, ksq, them) {
+            if us == WHITE && ksq == 4 {
+                if (p.castling & CASTLE_WK) != 0
+                    && p.mailbox[5] == EMPTY && p.mailbox[6] == EMPTY && p.mailbox[7] == WR
+                    && !p.is_square_attacked_magic(mt, 5, BLACK) && !p.is_square_attacked_magic(mt, 6, BLACK)
+                {
+                    out.push(encode_move(4, 6, 0, FLAG_CASTLE))
+                }
+                if (p.castling & CASTLE_WQ) != 0
+                    && p.mailbox[3] == EMPTY && p.mailbox[2] == EMPTY && p.mailbox[1] == EMPTY && p.mailbox[0] == WR
+                    && !p.is_square_attacked_magic(mt, 3, BLACK) && !p.is_square_attacked_magic(mt, 2, BLACK)
+                {
+                    out.push(encode_move(4, 2, 0, FLAG_CASTLE))
+                }
+            } else if us == BLACK && ksq == 60 {
+                if (p.castling & CASTLE_BK) != 0
+                    && p.mailbox[61] == EMPTY && p.mailbox[62] == EMPTY && p.mailbox[63] == BR
+                    && !p.is_square_attacked_magic(mt, 61, WHITE) && !p.is_square_attacked_magic(mt, 62, WHITE)
+                {
+                    out.push(encode_move(60, 62, 0, FLAG_CASTLE))
+                }
+                if (p.castling & CASTLE_BQ) != 0
+                    && p.mailbox[59] == EMPTY && p.mailbox[58] == EMPTY && p.mailbox[57] == EMPTY && p.mailbox[56] == BR
+                    && !p.is_square_attacked_magic(mt, 59, WHITE) && !p.is_square_attacked_magic(mt, 58, WHITE)
+                {
+                    out.push(encode_move(60, 58, 0, FLAG_CASTLE))
+                }
+            }
+        }
+    }
+}
+
+pub fn Position.has_non_pawn_material(p: Position, color: u8) -> bool {
+    let n = p.bb[make_piece(color, KNIGHT).to_u64()]
+    let b = p.bb[make_piece(color, BISHOP).to_u64()]
+    let r = p.bb[make_piece(color, ROOK).to_u64()]
+    let q = p.bb[make_piece(color, QUEEN).to_u64()]
+    (n | b | r | q) != 0
+}
+
+// Make a move (does NOT check legality; caller checks !in_check(prev_side)).
+pub fn Position.make_move(mut p: Position, z: Zobrist, mv: u32) {
+    let from = move_from(mv)
+    let to = move_to(mv)
+    let promo = move_promo(mv)
+    let flags = move_flags(mv)
+    let us = p.side
+    let moving = p.mailbox[from.to_u64()]
+    let captured = p.mailbox[to.to_u64()]
+
+    let undo = Undo {
+        mv,
+        captured,
+        castling: p.castling,
+        ep_square: p.ep_square,
+        halfmove: p.halfmove,
+        hash: p.hash,
+    }
+    p.undos.push(undo)
+
+    // Clear old ep hash
+    if p.ep_square < 64 {
+        p.hash = p.hash ^ z.ep_key(p.ep_square)
+        p.ep_square = NO_SQ
+    }
+    // Clear old castling hash
+    p.hash = p.hash ^ z.castle_key(p.castling)
+
+    // Halfmove clock
+    if piece_kind(moving) == PAWN || captured != EMPTY || flags == FLAG_EP {
+        p.halfmove = 0
+    } else {
+        p.halfmove += 1
+    }
+
+    // Remove moving piece from `from`
+    let _ = p.remove_piece(z, from)
+
+    // Handle capture / en passant
+    if flags == FLAG_EP {
+        let cap_sq: u8 = if us == WHITE { to - 8 } else { to + 8 }
+        let _ = p.remove_piece(z, cap_sq)
+    } else if captured != EMPTY {
+        let _ = p.remove_piece(z, to)
+    }
+
+    // Place moving (or promoted) piece on `to`
+    let placed: u8 = if promo > 0 {
+        make_piece(us, promo)
+    } else {
+        moving
+    }
+    p.put_piece(z, placed, to)
+
+    // Handle castling rook movement
+    if flags == FLAG_CASTLE {
+        if to == 6 { // white O-O
+            let _ = p.remove_piece(z, 7)
+            p.put_piece(z, WR, 5)
+        } else if to == 2 { // white O-O-O
+            let _ = p.remove_piece(z, 0)
+            p.put_piece(z, WR, 3)
+        } else if to == 62 { // black O-O
+            let _ = p.remove_piece(z, 63)
+            p.put_piece(z, BR, 61)
+        } else if to == 58 { // black O-O-O
+            let _ = p.remove_piece(z, 56)
+            p.put_piece(z, BR, 59)
+        }
+    }
+
+    // Set new en passant target on double pawn push
+    if flags == FLAG_DOUBLE_PUSH {
+        let ep_sq: u8 = if us == WHITE { from + 8 } else { from - 8 }
+        p.ep_square = ep_sq
+        p.hash = p.hash ^ z.ep_key(ep_sq)
+    }
+
+    // Update castling rights
+    p.castling = p.castling & castle_mask_for_sq(from) & castle_mask_for_sq(to)
+    p.hash = p.hash ^ z.castle_key(p.castling)
+
+    // Switch side
+    p.side = other_color(us)
+    p.hash = p.hash ^ z.side
+    if us == BLACK {
+        p.fullmove += 1
+    }
+    p.history.push(p.hash)
+}
+
+pub fn Position.unmake_move(mut p: Position, z: Zobrist) {
+    let undo_opt = (try p.undos.pop()).ok()
+    let .Some(undo) = undo_opt else { return }
+    let _ = try p.history.pop()
+
+    let mv = undo.mv
+    let from = move_from(mv)
+    let to = move_to(mv)
+    let promo = move_promo(mv)
+    let flags = move_flags(mv)
+
+    // Restore side
+    let us = other_color(p.side)
+    p.side = us
+    if us == BLACK {
+        p.fullmove -= 1
+    }
+
+    // Remove piece from `to`
+    let landed = p.remove_piece(z, to)
+    let orig_piece: u8 = if promo > 0 { make_piece(us, PAWN) } else { landed }
+    p.put_piece(z, orig_piece, from)
+
+    // Restore captured piece
+    if flags == FLAG_EP {
+        let cap_sq: u8 = if us == WHITE { to - 8 } else { to + 8 }
+        p.put_piece(z, make_piece(other_color(us), PAWN), cap_sq)
+    } else if undo.captured != EMPTY {
+        p.put_piece(z, undo.captured, to)
+    }
+
+    // Undo castling rook
+    if flags == FLAG_CASTLE {
+        if to == 6 {
+            let _ = p.remove_piece(z, 5)
+            p.put_piece(z, WR, 7)
+        } else if to == 2 {
+            let _ = p.remove_piece(z, 3)
+            p.put_piece(z, WR, 0)
+        } else if to == 62 {
+            let _ = p.remove_piece(z, 61)
+            p.put_piece(z, BR, 63)
+        } else if to == 58 {
+            let _ = p.remove_piece(z, 59)
+            p.put_piece(z, BR, 56)
+        }
+    }
+
+    p.castling = undo.castling
+    p.ep_square = undo.ep_square
+    p.halfmove = undo.halfmove
+    p.hash = undo.hash
+}
+
+pub fn Position.make_null_move(mut p: Position, z: Zobrist) {
+    let undo = Undo {
+        mv: 0,
+        captured: EMPTY,
+        castling: p.castling,
+        ep_square: p.ep_square,
+        halfmove: p.halfmove,
+        hash: p.hash,
+    }
+    p.undos.push(undo)
+    if p.ep_square < 64 {
+        p.hash = p.hash ^ z.ep_key(p.ep_square)
+        p.ep_square = NO_SQ
+    }
+    p.side = other_color(p.side)
+    p.hash = p.hash ^ z.side
+    p.halfmove += 1
+    p.history.push(p.hash)
+}
+
+pub fn Position.unmake_null_move(mut p: Position) {
+    let undo_opt = (try p.undos.pop()).ok()
+    let .Some(undo) = undo_opt else { return }
+    let _ = try p.history.pop()
+    p.side = other_color(p.side)
+    p.ep_square = undo.ep_square
+    p.halfmove = undo.halfmove
+    p.hash = undo.hash
+}
+
+priv fn push_promotions(mut out: Vec<u32>, from: u8, to: u8) {
+    out.push(encode_move(from, to, QUEEN, FLAG_NORMAL))
+    out.push(encode_move(from, to, ROOK, FLAG_NORMAL))
+    out.push(encode_move(from, to, BISHOP, FLAG_NORMAL))
+    out.push(encode_move(from, to, KNIGHT, FLAG_NORMAL))
+}
+
+@overflow(wrap)
+pub fn Position.gen_pseudo_moves(p: Position, captures_only: bool, mut out: Vec<u32>) {
+    let us = p.side
+    let them = other_color(us)
+    let us_occ = p.occ[us.to_u64()]
+    let them_occ = p.occ[them.to_u64()]
+    let all = p.occ[2]
+    let not_us = us_occ ^ 0xFFFFFFFFFFFFFFFF
+
+    // 1. Pawns
+    let pawns = p.bb[make_piece(us, PAWN).to_u64()]
+    while pawns != 0 {
+        let from = lsb_index(pawns)
+        pawns = pawns & (pawns - 1)
+        let r = sq_rank(from)
+
+        if us == WHITE {
+            let one_up: u8 = from + 8
+            if one_up < 64 && (all & sq_bit(one_up)) == 0 {
+                if r == 6 {
+                    push_promotions(mut out, from, one_up)
+                } else if !captures_only {
+                    out.push(encode_move(from, one_up, 0, FLAG_NORMAL))
+                    if r == 1 {
+                        let two_up: u8 = from + 16
+                        if (all & sq_bit(two_up)) == 0 {
+                            out.push(encode_move(from, two_up, 0, FLAG_DOUBLE_PUSH))
+                        }
+                    }
+                }
+            }
+            let attacks = pawn_attacks_bb(from, WHITE) & them_occ
+            while attacks != 0 {
+                let to = lsb_index(attacks)
+                attacks = attacks & (attacks - 1)
+                if r == 6 {
+                    push_promotions(mut out, from, to)
+                } else {
+                    out.push(encode_move(from, to, 0, FLAG_NORMAL))
+                }
+            }
+            if p.ep_square < 64 && (pawn_attacks_bb(from, WHITE) & sq_bit(p.ep_square)) != 0 {
+                out.push(encode_move(from, p.ep_square, 0, FLAG_EP))
+            }
+        } else {
+            let one_dn: u8 = from - 8
+            if from >= 8 && (all & sq_bit(one_dn)) == 0 {
+                if r == 1 {
+                    push_promotions(mut out, from, one_dn)
+                } else if !captures_only {
+                    out.push(encode_move(from, one_dn, 0, FLAG_NORMAL))
+                    if r == 6 {
+                        let two_dn: u8 = from - 16
+                        if (all & sq_bit(two_dn)) == 0 {
+                            out.push(encode_move(from, two_dn, 0, FLAG_DOUBLE_PUSH))
+                        }
+                    }
+                }
+            }
+            let attacks = pawn_attacks_bb(from, BLACK) & them_occ
+            while attacks != 0 {
+                let to = lsb_index(attacks)
+                attacks = attacks & (attacks - 1)
+                if r == 1 {
+                    push_promotions(mut out, from, to)
+                } else {
+                    out.push(encode_move(from, to, 0, FLAG_NORMAL))
+                }
+            }
+            if p.ep_square < 64 && (pawn_attacks_bb(from, BLACK) & sq_bit(p.ep_square)) != 0 {
+                out.push(encode_move(from, p.ep_square, 0, FLAG_EP))
+            }
+        }
+    }
+
+    let target_mask = if captures_only { them_occ } else { not_us }
+
+    // 2. Knights
+    let knights = p.bb[make_piece(us, KNIGHT).to_u64()]
+    while knights != 0 {
+        let from = lsb_index(knights)
+        knights = knights & (knights - 1)
+        let att = knight_attacks_bb(from) & target_mask
+        while att != 0 {
+            let to = lsb_index(att)
+            att = att & (att - 1)
+            out.push(encode_move(from, to, 0, FLAG_NORMAL))
+        }
+    }
+
+    // 3. Bishops
+    let bishops = p.bb[make_piece(us, BISHOP).to_u64()]
+    while bishops != 0 {
+        let from = lsb_index(bishops)
+        bishops = bishops & (bishops - 1)
+        let att = bishop_attacks_bb(from, all) & target_mask
+        while att != 0 {
+            let to = lsb_index(att)
+            att = att & (att - 1)
+            out.push(encode_move(from, to, 0, FLAG_NORMAL))
+        }
+    }
+
+    // 4. Rooks
+    let rooks = p.bb[make_piece(us, ROOK).to_u64()]
+    while rooks != 0 {
+        let from = lsb_index(rooks)
+        rooks = rooks & (rooks - 1)
+        let att = rook_attacks_bb(from, all) & target_mask
+        while att != 0 {
+            let to = lsb_index(att)
+            att = att & (att - 1)
+            out.push(encode_move(from, to, 0, FLAG_NORMAL))
+        }
+    }
+
+    // 5. Queens
+    let queens = p.bb[make_piece(us, QUEEN).to_u64()]
+    while queens != 0 {
+        let from = lsb_index(queens)
+        queens = queens & (queens - 1)
+        let att = queen_attacks_bb(from, all) & target_mask
+        while att != 0 {
+            let to = lsb_index(att)
+            att = att & (att - 1)
+            out.push(encode_move(from, to, 0, FLAG_NORMAL))
+        }
+    }
+
+    // 6. King + Castling
+    let ksq = p.king_sq(us)
+    if ksq != NO_SQ {
+        let att = king_attacks_bb(ksq) & target_mask
+        while att != 0 {
+            let to = lsb_index(att)
+            att = att & (att - 1)
+            out.push(encode_move(ksq, to, 0, FLAG_NORMAL))
+        }
+
+        if !captures_only && !p.is_square_attacked(ksq, them) {
+            if us == WHITE && ksq == 4 {
+                if (p.castling & CASTLE_WK) != 0
+                    && p.mailbox[5] == EMPTY && p.mailbox[6] == EMPTY
+                    && p.mailbox[7] == WR
+                    && !p.is_square_attacked(5, BLACK)
+                    && !p.is_square_attacked(6, BLACK)
+                {
+                    out.push(encode_move(4, 6, 0, FLAG_CASTLE))
+                }
+                if (p.castling & CASTLE_WQ) != 0
+                    && p.mailbox[3] == EMPTY && p.mailbox[2] == EMPTY && p.mailbox[1] == EMPTY
+                    && p.mailbox[0] == WR
+                    && !p.is_square_attacked(3, BLACK)
+                    && !p.is_square_attacked(2, BLACK)
+                {
+                    out.push(encode_move(4, 2, 0, FLAG_CASTLE))
+                }
+            } else if us == BLACK && ksq == 60 {
+                if (p.castling & CASTLE_BK) != 0
+                    && p.mailbox[61] == EMPTY && p.mailbox[62] == EMPTY
+                    && p.mailbox[63] == BR
+                    && !p.is_square_attacked(61, WHITE)
+                    && !p.is_square_attacked(62, WHITE)
+                {
+                    out.push(encode_move(60, 62, 0, FLAG_CASTLE))
+                }
+                if (p.castling & CASTLE_BQ) != 0
+                    && p.mailbox[59] == EMPTY && p.mailbox[58] == EMPTY && p.mailbox[57] == EMPTY
+                    && p.mailbox[56] == BR
+                    && !p.is_square_attacked(59, WHITE)
+                    && !p.is_square_attacked(58, WHITE)
+                {
+                    out.push(encode_move(60, 58, 0, FLAG_CASTLE))
+                }
+            }
+        }
+    }
+}
+
+pub fn Position.gen_legal_moves(mut p: Position, z: Zobrist) -> Vec<u32> {
+    let pseudo: Vec<u32> = Vec.with_capacity(64)
+    p.gen_pseudo_moves(false, mut pseudo)
+    let legal: Vec<u32> = Vec.with_capacity(pseudo.len())
+    let us = p.side
+    for i in 0..pseudo.len() {
+        let mv = pseudo[i]
+        p.make_move(z, mv)
+        if !p.in_check(us) {
+            legal.push(mv)
+        }
+        p.unmake_move(z)
+    }
+    legal
+}
+
+pub fn Position.find_legal_move(mut p: Position, z: Zobrist, uci: str) -> Option<u32> {
+    let legal = p.gen_legal_moves(z)
+    let target = uci.trim()
+    for i in 0..legal.len() {
+        let mv = legal[i]
+        if move_to_uci(mv) == target {
+            return .Some(mv)
+        }
+    }
+    .None
+}
+
+// Draw & termination detection
+pub fn Position.is_fifty_move_draw(p: Position) -> bool {
+    p.halfmove >= 100
+}
+
+pub fn Position.is_repetition(p: Position, needed: u64) -> bool {
+    let n = p.history.len()
+    if n < 3 { return false }
+    let cur = p.hash
+    let count: u64 = 0
+    let max_back = p.halfmove.to_u64()
+    let start: u64 = if n > max_back + 1 { n - max_back - 1 } else { 0 }
+    let i: u64 = n
+    while i > start {
+        i -= 1
+        if p.history[i] == cur {
+            count += 1
+            if count >= needed {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn Position.is_insufficient_material(p: Position) -> bool {
+    let pawns = p.bb[WP.to_u64()] | p.bb[BP.to_u64()]
+    let rooks = p.bb[WR.to_u64()] | p.bb[BR.to_u64()]
+    let queens = p.bb[WQ.to_u64()] | p.bb[BQ.to_u64()]
+    if (pawns | rooks | queens) != 0 {
+        return false
+    }
+    let wn = pop_count(p.bb[WN.to_u64()])
+    let wb = pop_count(p.bb[WB.to_u64()])
+    let bn = pop_count(p.bb[BN.to_u64()])
+    let bb = pop_count(p.bb[BB.to_u64()])
+    let total = wn + wb + bn + bb
+    if total <= 1 {
+        return true // K vs K, K+N vs K, K+B vs K
+    }
+    if total == 2 && wb == 1 && bb == 1 {
+        let wsq = lsb_index(p.bb[WB.to_u64()])
+        let bsq = lsb_index(p.bb[BB.to_u64()])
+        let wcol = (sq_rank(wsq) + sq_file(wsq)) & 1
+        let bcol = (sq_rank(bsq) + sq_file(bsq)) & 1
+        return wcol == bcol
+    }
+    false
+}
+
+pub fn Position.perft(mut p: Position, z: Zobrist, depth: u32) -> u64 {
+    if depth == 0 { return 1 }
+    let pseudo: Vec<u32> = Vec.with_capacity(64)
+    p.gen_pseudo_moves(false, mut pseudo)
+    let nodes: u64 = 0
+    let us = p.side
+    for i in 0..pseudo.len() {
+        let mv = pseudo[i]
+        p.make_move(z, mv)
+        if !p.in_check(us) {
+            if depth == 1 {
+                nodes += 1
+            } else {
+                nodes += p.perft(z, depth - 1)
+            }
+        }
+        p.unmake_move(z)
+    }
+    nodes
+}
+
+pub fn Position.render_board(p: Position) -> str {
+    let b = std.bytes.Bytes.with_capacity(320)
+    b.push_str("\n  +---+---+---+---+---+---+---+---+\n")
+    for ri in 0..8u64 {
+        let rank: u8 = (7 - ri).to_u8()
+        b.push_u64((rank + 1).to_u64())
+        b.push_str(" |")
+        for fi in 0..8u8 {
+            let sq = rank * 8 + fi
+            let pc = p.mailbox[sq.to_u64()]
+            b.push_byte(32)
+            b.push_byte(piece_to_char(pc))
+            b.push_str(" |")
+        }
+        b.push_str("\n  +---+---+---+---+---+---+---+---+\n")
+    }
+    b.push_str("    a   b   c   d   e   f   g   h\n")
+    let turn_str = if p.side == WHITE { "White" } else { "Black" }
+    b.push_str("Turn: $turn_str")
+    if p.in_check(p.side) {
+        b.push_str("  [CHECK!]")
+    }
+    b.push_str("  | Castling: ")
+    if p.castling == 0 {
+        b.push_byte(45)
+    } else {
+        if (p.castling & CASTLE_WK) != 0 { b.push_byte(75) }
+        if (p.castling & CASTLE_WQ) != 0 { b.push_byte(81) }
+        if (p.castling & CASTLE_BK) != 0 { b.push_byte(107) }
+        if (p.castling & CASTLE_BQ) != 0 { b.push_byte(113) }
+    }
+    b.push_str(" | EP: ")
+    b.push_str(sq_to_str(p.ep_square))
+    b.push_str(" | Halfmove: ")
+    b.push_u64(p.halfmove.to_u64())
+    b.push_str(" | Fullmove: ")
+    b.push_u64(p.fullmove.to_u64())
+    b.push_str("\n")
+    b.to_str() ?? ""
+}

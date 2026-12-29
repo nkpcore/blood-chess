@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Blood Chess — Play, Puzzles, Analysis</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="platform-shell">
+    <!-- Left Navigation Rail (Chess.com style) -->
+    <nav class="nav-rail" aria-label="Primary navigation">
+      <div class="nav-logo" title="Blood Chess 0.2">
+        <span class="logo-mark">B</span>
+        <span class="logo-text">Blood<span>Chess</span></span>
+      </div>
+      <button class="nav-item" data-view="home">
+        <span class="nav-icon">&#127968;</span>
+        <span class="nav-label">Home</span>
+      </button>
+      <button class="nav-item active" data-view="play">
+        <span class="nav-icon">&#9823;</span>
+        <span class="nav-label">Play</span>
+      </button>
+      <button class="nav-item" data-view="online">
+        <span class="nav-icon">&#127760;</span>
+        <span class="nav-label">Online</span>
+      </button>
+      <button class="nav-item" data-view="puzzles">
+        <span class="nav-icon">&#129513;</span>
+        <span class="nav-label">Puzzles</span>
+      </button>
+      <button class="nav-item" data-view="learn">
+        <span class="nav-icon">&#127891;</span>
+        <span class="nav-label">Learn</span>
+      </button>
+      <button class="nav-item" data-view="review">
+        <span class="nav-icon">&#128202;</span>
+        <span class="nav-label">Review</span>
+      </button>
+      <button class="nav-item" data-view="analysis">
+        <span class="nav-icon">&#128269;</span>
+        <span class="nav-label">Analysis</span>
+      </button>
+      <button class="nav-item" data-view="openings">
+        <span class="nav-icon">&#128214;</span>
+        <span class="nav-label">Openings</span>
+      </button>
+      <button class="nav-item" data-view="history">
+        <span class="nav-icon">&#128339;</span>
+        <span class="nav-label">History</span>
+      </button>
+      <div class="nav-spacer"></div>
+      <button class="nav-item" data-view="settings">
+        <span class="nav-icon">&#9881;</span>
+        <span class="nav-label">Settings</span>
+      </button>
+    </nav>
+
+    <!-- Center Board Stage -->
+    <main class="board-column">
+      <div class="player-bar" id="top-player-bar">
+        <div class="player-identity">
+          <div class="avatar engine-avatar" id="top-avatar">B</div>
+          <div class="player-meta">
+            <div class="player-name-row">
+              <span class="player-name" id="top-name">Sable (Master)</span>
+              <span class="badge" id="top-badge">2000</span>
+            </div>
+            <div class="captured-row" id="top-captured"></div>
+          </div>
+          <div class="bot-bubble hidden" id="bot-bubble"></div>
+        </div>
+        <div class="clock-box" id="top-clock">--:--</div>
+      </div>
+
+      <div class="board-stage">
+        <div class="eval-bar-wrap" title="Blood Engine Evaluation">
+          <div class="eval-bar">
+            <div class="eval-white" id="eval-white" style="height: 50%"></div>
+            <span class="eval-label eval-label-bottom" id="eval-label">0.0</span>
+          </div>
+        </div>
+
+        <div class="board-wrap" id="board-wrap">
+          <div class="board" id="board" aria-label="Chessboard"></div>
+          <!-- SVG overlay for right-click arrows & engine best-move arrows -->
+          <svg class="arrow-layer" id="arrow-layer" viewBox="0 0 800 800" preserveAspectRatio="none"></svg>
+
+          <!-- Promotion Picker Modal -->
+          <div class="promo-overlay hidden" id="promo-overlay">
+            <div class="promo-dialog" id="promo-dialog"></div>
+          </div>
+
+          <!-- Game Over Overlay -->
+          <div class="gameover-overlay hidden" id="gameover-overlay">
+            <div class="gameover-card">
+              <h2 id="gameover-title">Checkmate</h2>
+              <p id="gameover-subtitle">White wins</p>
+              <div class="gameover-actions">
+                <button class="btn btn-primary" id="btn-rematch">Rematch</button>
+                <button class="btn btn-secondary" id="btn-analyze-game">Analyze</button>
+                <button class="btn btn-secondary" id="btn-review">Close</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="player-bar" id="bottom-player-bar">
+        <div class="player-identity">
+          <div class="avatar human-avatar" id="bottom-avatar">Y</div>
+          <div class="player-meta">
+            <div class="player-name-row">
+              <span class="player-name" id="bottom-name">You</span>
+              <span class="badge badge-muted" id="bottom-badge">White</span>
+            </div>
+            <div class="captured-row" id="bottom-captured"></div>
+          </div>
+        </div>
+        <div class="clock-box" id="bottom-clock">--:--</div>
+      </div>
+    </main>
+
+    <!-- Right Dynamic Panel -->
+    <aside class="side-panel">
+      <div class="panel-header">
+        <h1 id="panel-title">Play</h1>
+        <span class="engine-status" id="engine-status">Ready</span>
+      </div>
+
+      <!-- Engine Telemetry Bar (visible on Play & Analysis) -->
+      <div class="engine-card" id="engine-card">
+        <div class="engine-stats">
+          <div class="stat">
+            <span class="stat-label">Score</span>
+            <span class="stat-value" id="stat-score">0.00</span>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Depth</span>
+            <span class="stat-value" id="stat-depth">—</span>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Nodes</span>
+            <span class="stat-value" id="stat-nodes">—</span>
+          </div>
+        </div>
+        <div class="pv-line" id="stat-pv">Blood Chess 0.2 • Magic BB + SEE + IIR + ProbCut + SE + SMP</div>
+      </div>
+
+      <!-- VIEW: HOME DASHBOARD -->
+      <div class="view-pane hidden" id="view-home">
+        <div class="profile-card">
+          <div class="profile-top">
+            <div class="avatar human-avatar">Y</div>
+            <div>
+              <div class="player-name">Your Profile</div>
+              <div class="list-item-sub" id="profile-record">0W / 0L / 0D</div>
+            </div>
+          </div>
+          <div class="rating-grid">
+            <div class="rating-tile"><span class="rt-label">Rapid</span><span class="rt-val" id="rt-rapid">1200</span></div>
+            <div class="rating-tile"><span class="rt-label">Blitz</span><span class="rt-val" id="rt-blitz">1200</span></div>
+            <div class="rating-tile"><span class="rt-label">Bullet</span><span class="rt-val" id="rt-bullet">1200</span></div>
+            <div class="rating-tile"><span class="rt-label">Puzzle</span><span class="rt-val" id="rt-puzzle">1200</span></div>
+          </div>
+        </div>
+        <div class="home-grid">
+          <button class="home-card" id="hc-rapid"><span class="home-card-icon">&#9201;</span><span class="home-card-title">Play 10 min</span><span class="home-card-sub">Rapid vs Blood</span></button>
+          <button class="home-card" id="hc-bots"><span class="home-card-icon">&#129302;</span><span class="home-card-title">Play Bots</span><span class="home-card-sub">400 to 2400 Elo</span></button>
+          <button class="home-card" id="hc-puzzles"><span class="home-card-icon">&#129513;</span><span class="home-card-title">Puzzles</span><span class="home-card-sub">Classic &amp; Rush</span></button>
+          <button class="home-card" id="hc-online"><span class="home-card-icon">&#127760;</span><span class="home-card-title">Play Online</span><span class="home-card-sub">Room &amp; Invite</span></button>
+          <button class="home-card" id="hc-review"><span class="home-card-icon">&#128202;</span><span class="home-card-title">Game Review</span><span class="home-card-sub">Accuracy &amp; Graph</span></button>
+          <button class="home-card" id="hc-learn"><span class="home-card-icon">&#127891;</span><span class="home-card-title">Endgame Drills</span><span class="home-card-sub">Practice Mates</span></button>
+        </div>
+        <div class="puzzle-card">
+          <div class="puzzle-meta-row">
+            <span class="badge">Daily Puzzle</span>
+            <span class="puzzle-rating" id="daily-puzzle-rating">—</span>
+          </div>
+          <div class="list-item-top">
+            <span id="daily-puzzle-title">Today's Tactic</span>
+            <button class="btn btn-primary btn-sm" id="btn-daily-puzzle">Solve</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW: LEARN / ENDGAME DRILLS & VISION TRAINER -->
+      <div class="view-pane hidden" id="view-learn">
+        <div class="mode-tabs">
+          <button class="mode-tab active" data-lmode="drills">Endgame Drills</button>
+          <button class="mode-tab" data-lmode="vision">Vision Trainer</button>
+        </div>
+        <div id="learn-drills-pane">
+          <p class="panel-hint">Practice classic checkmates and theoretical endgames live against Blood Chess 0.3.</p>
+          <div class="list-scroll" id="drills-list"></div>
+        </div>
+        <div id="learn-vision-pane" class="hidden">
+          <div class="puzzle-card vision-card">
+            <div class="puzzle-meta-row">
+              <span class="badge" id="vision-timer">30s</span>
+              <span class="puzzle-rating">Best: <strong id="vision-best">0</strong></span>
+            </div>
+            <div class="vision-target" id="vision-target">--</div>
+            <p class="puzzle-feedback" id="vision-feedback">Click the named square as fast as you can!</p>
+            <div class="puzzle-streak-row">
+              <span>Hits: <strong id="vision-hits">0</strong></span>
+              <span>Misses: <strong id="vision-misses">0</strong></span>
+            </div>
+            <button class="btn btn-primary full-width" id="btn-vision-start">Start 30s Vision Drill</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW: PLAY -->
+      <div class="view-pane" id="view-play">
+        <div class="opening-banner" id="opening-banner">
+          <span id="opening-name">Starting Position</span>
+          <span class="eco" id="opening-eco">—</span>
+        </div>
+        <div class="mode-tabs">
+          <button class="mode-tab active" data-mode="engine">vs Engine</button>
+          <button class="mode-tab" data-mode="local">2-Player</button>
+        </div>
+
+        <div class="moves-section">
+          <div class="moves-header">
+            <span>Moves</span>
+            <span class="move-nav-btns">
+              <button class="mini-btn" id="btn-first" title="Start">|&lt;</button>
+              <button class="mini-btn" id="btn-prev" title="Previous">&lt;</button>
+              <button class="mini-btn" id="btn-next" title="Next">&gt;</button>
+              <button class="mini-btn" id="btn-last" title="Latest">&gt;|</button>
+            </span>
+          </div>
+          <div class="moves-list" id="moves-list"></div>
+        </div>
+
+        <div class="action-grid">
+          <button class="btn btn-primary" id="btn-new">New Game</button>
+          <button class="btn btn-secondary" id="btn-undo">Undo</button>
+          <button class="btn btn-secondary" id="btn-hint">Hint</button>
+          <button class="btn btn-secondary" id="btn-flip">Flip</button>
+          <button class="btn btn-secondary" id="btn-draw">Offer Draw</button>
+          <button class="btn btn-danger" id="btn-resign">Resign</button>
+        </div>
+
+        <div class="settings-card">
+          <div class="setting-row" id="row-bot">
+            <label for="select-bot">Opponent</label>
+            <select id="select-bot"></select>
+          </div>
+          <div class="setting-row">
+            <label for="select-side">Play as</label>
+            <select id="select-side">
+              <option value="w" selected>White</option>
+              <option value="b">Black</option>
+              <option value="r">Random</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <label for="select-clock">Time Control</label>
+            <select id="select-clock">
+              <option value="0|0" selected>Unlimited</option>
+              <option value="60|0">Bullet 1+0</option>
+              <option value="120|1">Bullet 2+1</option>
+              <option value="180|0">Blitz 3+0</option>
+              <option value="180|2">Blitz 3+2</option>
+              <option value="300|0">Blitz 5+0</option>
+              <option value="600|0">Rapid 10+0</option>
+              <option value="900|10">Rapid 15+10</option>
+              <option value="1800|0">Classical 30+0</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW: PUZZLES -->
+      <div class="view-pane hidden" id="view-puzzles">
+        <div class="mode-tabs">
+          <button class="mode-tab active" data-pmode="classic">Classic</button>
+          <button class="mode-tab" data-pmode="rush">Puzzle Rush (3m)</button>
+        </div>
+        <div class="rush-hud hidden" id="rush-hud">
+          <span>&#9201; <strong id="rush-timer">3:00</strong></span>
+          <span>&#9733; <strong id="rush-score">0</strong></span>
+          <span id="rush-strikes" class="rush-strikes">&#10060;&#10060;&#10060;</span>
+          <span>Best: <strong id="rush-best">0</strong></span>
+        </div>
+        <div class="puzzle-card">
+          <div class="puzzle-meta-row">
+            <span class="badge" id="puzzle-theme">Mate in 1</span>
+            <span class="puzzle-rating" id="puzzle-rating">Rating 600</span>
+          </div>
+          <h3 id="puzzle-title">Back Rank Mate</h3>
+          <p class="puzzle-feedback" id="puzzle-feedback">Find the best move!</p>
+          <div class="puzzle-streak-row">
+            <span>Streak: <strong id="puzzle-streak">0</strong></span>
+            <span>Solved: <strong id="puzzle-solved">0</strong></span>
+          </div>
+        </div>
+        <div class="action-grid">
+          <button class="btn btn-primary" id="btn-puzzle-next">Next Puzzle</button>
+          <button class="btn btn-secondary" id="btn-puzzle-hint">Hint</button>
+          <button class="btn btn-secondary" id="btn-puzzle-retry">Retry</button>
+          <button class="btn btn-secondary" id="btn-puzzle-solve">Show Solution</button>
+        </div>
+        <div class="list-scroll" id="puzzle-list"></div>
+      </div>
+
+      <!-- VIEW: ONLINE MULTIPLAYER -->
+      <div class="view-pane hidden" id="view-online">
+        <div class="puzzle-card" id="online-lobby">
+          <h3>Online Rooms</h3>
+          <p class="panel-hint">Create a room and share the 6-character code or invite link. Spectators join automatically when both seats are filled.</p>
+          <div class="setting-row">
+            <label for="online-color">Your Color</label>
+            <select id="online-color">
+              <option value="w">White</option>
+              <option value="b">Black</option>
+              <option value="r">Random</option>
+            </select>
+          </div>
+          <button class="btn btn-primary full-width" id="btn-create-room">Create Room</button>
+          <div class="fen-section">
+            <input type="text" id="online-code-input" placeholder="ROOM CODE" maxlength="6" />
+            <button class="btn btn-secondary btn-sm" id="btn-join-room">Join</button>
+          </div>
+        </div>
+        <div class="puzzle-card hidden" id="online-active-card">
+          <div class="puzzle-meta-row">
+            <span class="badge" id="online-room-badge">ROOM ------</span>
+            <span id="online-role-label" class="puzzle-rating">White</span>
+          </div>
+          <p class="puzzle-feedback" id="online-status">Waiting for opponent...</p>
+          <div class="action-grid">
+            <button class="btn btn-secondary btn-sm" id="btn-copy-invite">Copy Invite Link</button>
+            <button class="btn btn-danger btn-sm" id="btn-online-resign">Resign</button>
+            <button class="btn btn-secondary btn-sm" id="btn-online-rematch">Rematch</button>
+            <button class="btn btn-secondary btn-sm" id="btn-leave-room">Leave</button>
+          </div>
+        </div>
+        <div class="moves-section">
+          <div class="moves-header"><span>Room Moves</span></div>
+          <div class="moves-list" id="online-moves-list"></div>
+        </div>
+      </div>
+
+      <!-- VIEW: GAME REVIEW -->
+      <div class="view-pane hidden" id="view-review">
+        <div class="puzzle-card">
+          <div class="accuracy-row">
+            <div class="acc-box">
+              <span class="stat-label">White Accuracy</span>
+              <span class="acc-value" id="review-w-acc">—</span>
+            </div>
+            <div class="acc-box">
+              <span class="stat-label">Black Accuracy</span>
+              <span class="acc-value" id="review-b-acc">—</span>
+            </div>
+          </div>
+          <svg class="eval-graph" id="eval-graph" viewBox="0 0 320 90" preserveAspectRatio="none"></svg>
+          <div class="cls-summary-table hidden" id="cls-summary-table"></div>
+          <div class="coach-bubble hidden" id="coach-bubble"></div>
+          <button class="btn btn-primary full-width" id="btn-run-review">Run Game Review</button>
+          <button class="btn btn-secondary btn-sm full-width" id="btn-next-mistake">Next Mistake / Blunder</button>
+          <p class="panel-hint" id="review-status">Play a game (or import PGN in Analysis) then click Run Game Review.</p>
+        </div>
+        <div class="list-scroll" id="review-moves-list"></div>
+      </div>
+
+      <!-- VIEW: ANALYSIS -->
+      <div class="view-pane hidden" id="view-analysis">
+        <div class="moves-section">
+          <div class="moves-header">
+            <span>Analysis Board</span>
+            <span class="move-nav-btns">
+              <button class="mini-btn" id="ab-first">|&lt;</button>
+              <button class="mini-btn" id="ab-prev">&lt;</button>
+              <button class="mini-btn" id="ab-next">&gt;</button>
+              <button class="mini-btn" id="ab-last">&gt;|</button>
+            </span>
+          </div>
+          <div class="moves-list" id="analysis-moves-list"></div>
+        </div>
+        <div class="action-grid">
+          <button class="btn btn-primary" id="btn-analyze-now">Analyze Now</button>
+          <button class="btn btn-secondary" id="btn-multipv">Top 3 Lines</button>
+          <button class="btn btn-secondary" id="btn-analysis-play">Play Best Move</button>
+          <button class="btn btn-secondary" id="btn-analysis-flip">Flip</button>
+        </div>
+        <div class="multipv-box hidden" id="multipv-box"></div>
+        <div class="action-grid">
+          <button class="btn btn-secondary btn-sm" id="btn-analysis-reset">Reset Start</button>
+          <button class="btn btn-secondary btn-sm" id="btn-toggle-threats">Threat Map</button>
+        </div>
+        <div class="settings-card">
+          <div class="setting-row">
+            <label for="analysis-depth">Analysis Depth</label>
+            <select id="analysis-depth">
+              <option value="3">3</option>
+              <option value="4">4</option>
+              <option value="5" selected>5</option>
+              <option value="6">6</option>
+              <option value="7">7</option>
+              <option value="8">8</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <label for="toggle-auto-analyze">Auto-Analyze</label>
+            <input type="checkbox" id="toggle-auto-analyze" checked />
+          </div>
+        </div>
+        <div class="fen-section">
+          <input type="text" id="fen-input" spellcheck="false" aria-label="FEN string" />
+          <button class="btn btn-secondary btn-sm" id="btn-load-fen">Load</button>
+          <button class="btn btn-secondary btn-sm" id="btn-copy-fen">Copy</button>
+        </div>
+        <button class="btn btn-secondary btn-sm full-width" id="btn-export-pgn">Copy PGN</button>
+        <div class="pgn-import-box">
+          <textarea id="pgn-import-input" rows="2" placeholder="Paste PGN moves (e.g. 1. e4 e5 2. Nf3 Nc6)..."></textarea>
+          <button class="btn btn-secondary btn-sm full-width" id="btn-import-pgn">Import PGN</button>
+        </div>
+      </div>
+
+      <!-- VIEW: OPENINGS -->
+      <div class="view-pane hidden" id="view-openings">
+        <p class="panel-hint">Click any opening to load it onto the board and play or analyze from there.</p>
+        <div class="list-scroll" id="openings-list"></div>
+      </div>
+
+      <!-- VIEW: HISTORY -->
+      <div class="view-pane hidden" id="view-history">
+        <div class="history-header-row">
+          <span class="panel-hint">Saved locally in your browser</span>
+          <button class="btn btn-secondary btn-sm" id="btn-clear-history">Clear</button>
+        </div>
+        <div class="list-scroll" id="history-list"></div>
+      </div>
+
+      <!-- VIEW: SETTINGS -->
+      <div class="view-pane hidden" id="view-settings">
+        <div class="settings-card">
+          <div class="setting-row">
+            <label for="select-theme">Board Theme</label>
+            <select id="select-theme"></select>
+          </div>
+          <div class="setting-row">
+            <label for="select-sound-theme">Sound Theme</label>
+            <select id="select-sound-theme">
+              <option value="wood" selected>Classic Wood</option>
+              <option value="digital">Digital Click</option>
+              <option value="soft">Subtle Soft</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <label for="toggle-zen">Zen Mode (Key: Z)</label>
+            <input type="checkbox" id="toggle-zen" />
+          </div>
+          <div class="setting-row">
+            <label for="toggle-sound">Sound Effects</label>
+            <input type="checkbox" id="toggle-sound" checked />
+          </div>
+          <div class="setting-row">
+            <label for="toggle-coords">Show Coordinates</label>
+            <input type="checkbox" id="toggle-coords" checked />
+          </div>
+          <div class="setting-row">
+            <label for="toggle-auto-queen">Auto-Queen Promo</label>
+            <input type="checkbox" id="toggle-auto-queen" />
+          </div>
+          <div class="setting-row">
+            <label for="select-threads">Engine Threads (SMP)</label>
+            <select id="select-threads">
+              <option value="1">1</option>
+              <option value="2" selected>2</option>
+              <option value="4">4</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <label for="select-hash">Engine Hash (MB)</label>
+            <select id="select-hash">
+              <option value="8">8 MB</option>
+              <option value="16" selected>16 MB</option>
+              <option value="32">32 MB</option>
+              <option value="64">64 MB</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <label for="range-board-size">Board Size</label>
+            <input type="range" id="range-board-size" min="420" max="720" step="10" value="600" />
+          </div>
+          <div class="setting-row">
+            <label for="toggle-nnue">Use NNUE (blood-v1)</label>
+            <input type="checkbox" id="toggle-nnue" />
+          </div>
+        </div>
+        <div class="panel-hint">
+          <strong>Shortcuts &amp; Controls:</strong><br/>
+          • Drag or click pieces (premoves supported!)<br/>
+          • Right-click &amp; drag to draw arrows<br/>
+          • Arrows ← → ↑ ↓ step moves; F flips board
+        </div>
+      </div>
+    </aside>
+
+    <!-- Full-Page Container (replaces board+sidebar cleanly for Home, Openings, History, Settings) -->
+    <section class="fullpage-container" id="fullpage-container" aria-live="polite"></section>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script src="pieces.js"></script>
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

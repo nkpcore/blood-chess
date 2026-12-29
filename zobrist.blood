@@ -1,0 +1,58 @@
+namespace blood_chess
+
+pub struct Zobrist {
+    pub pieces: Vec<u64>   // 12 * 64 = 768
+    pub castling: Vec<u64> // 16
+    pub ep: Vec<u64>       // 8
+    pub side: u64
+}
+
+@overflow(wrap)
+fn splitmix64(state: u64) -> (u64, u64) {
+    let s = state + 0x9E3779B97F4A7C15
+    let z = s
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z = z ^ (z >> 31)
+    (s, z)
+}
+
+pub fn Zobrist.new() -> Zobrist {
+    let state: u64 = 0x517CC1B727220A95
+    let pieces: Vec<u64> = Vec.with_capacity(768)
+    for _ in 0..768u64 {
+        let (ns, v) = splitmix64(state)
+        state = ns
+        pieces.push(v)
+    }
+    let castling: Vec<u64> = Vec.with_capacity(16)
+    for _ in 0..16u64 {
+        let (ns, v) = splitmix64(state)
+        state = ns
+        castling.push(v)
+    }
+    let ep: Vec<u64> = Vec.with_capacity(8)
+    for _ in 0..8u64 {
+        let (ns, v) = splitmix64(state)
+        state = ns
+        ep.push(v)
+    }
+    let (_, side) = splitmix64(state)
+    Zobrist { pieces, castling, ep, side }
+}
+
+pub fn Zobrist.piece_key(z: Zobrist, p: u8, sq: u8) -> u64 {
+    z.pieces[p.to_u64() * 64 + sq.to_u64()]
+}
+
+pub fn Zobrist.castle_key(z: Zobrist, c: u8) -> u64 {
+    z.castling[(c & 15).to_u64()]
+}
+
+pub fn Zobrist.ep_key(z: Zobrist, sq: u8) -> u64 {
+    if sq < 64 {
+        z.ep[sq_file(sq).to_u64()]
+    } else {
+        0
+    }
+}

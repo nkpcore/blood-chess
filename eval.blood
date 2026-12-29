@@ -1,0 +1,375 @@
+namespace blood_chess
+
+// PeSTO tapered evaluation (Rofchade values, oriented from White's perspective
+// where index 0 = a8 .. 63 = h1; our board uses a1 = 0 .. h8 = 63, so for a White
+// piece on `sq` we index `sq ^ 56`, and for a Black piece on `sq` we index `sq`).
+
+const MG_VALUE: [i32; 6] = [82, 337, 365, 477, 1025, 0]
+const EG_VALUE: [i32; 6] = [94, 281, 297, 512, 936, 0]
+const GAME_PHASE_INC: [i32; 6] = [0, 1, 1, 2, 4, 0]
+
+const MG_PAWN_TABLE: [i32; 64] = [
+      0,   0,   0,   0,   0,   0,  0,   0,
+     98, 134,  61,  95,  68, 126, 34, -11,
+     -6,   7,  26,  31,  65,  56, 25, -20,
+    -14,  13,   6,  21,  23,  12, 17, -23,
+    -27,  -2,  -5,  12,  17,   6, 10, -25,
+    -26,  -4,  -4, -10,   3,   3, 33, -12,
+    -35,  -1, -20, -23, -15,  24, 38, -22,
+      0,   0,   0,   0,   0,   0,  0,   0,
+]
+
+const EG_PAWN_TABLE: [i32; 64] = [
+      0,   0,   0,   0,   0,   0,   0,   0,
+    178, 173, 158, 134, 147, 132, 165, 187,
+     94, 100,  85,  67,  56,  53,  82,  84,
+     32,  24,  13,   5,  -2,   4,  17,  17,
+     13,   9,  -3,  -7,  -7,  -8,   3,  -1,
+      4,   7,  -6,   1,   0,  -5,  -1,  -8,
+     13,   8,   8,  10,  13,   0,   2,  -7,
+      0,   0,   0,   0,   0,   0,   0,   0,
+]
+
+const MG_KNIGHT_TABLE: [i32; 64] = [
+    -167, -89, -34, -49,  61, -97, -15, -107,
+     -73, -41,  72,  36,  23,  62,   7,  -17,
+     -47,  60,  37,  65,  84, 129,  73,   44,
+      -9,  17,  19,  53,  37,  69,  18,   22,
+     -13,   4,  16,  13,  28,  19,  21,   -8,
+     -23,  -9,  12,  10,  19,  17,  25,  -16,
+     -29, -53, -12,  -3,  -1,  18, -14,  -19,
+    -105, -21, -58, -33, -17, -28, -19,  -23,
+]
+
+const EG_KNIGHT_TABLE: [i32; 64] = [
+    -58, -38, -13, -28, -31, -27, -63, -99,
+    -25,  -8, -25,  -2,  -9, -25, -24, -52,
+    -24, -20,  10,   9,  -1,  -9, -19, -41,
+    -17,   3,  22,  22,  22,  11,   8, -18,
+    -18,  -6,  16,  25,  16,  17,   4, -18,
+    -23,  -3,  -1,  15,  10,  -3, -20, -22,
+    -42, -20, -10,  -5,  -2, -20, -23, -44,
+    -29, -51, -23, -15, -22, -18, -50, -64,
+]
+
+const MG_BISHOP_TABLE: [i32; 64] = [
+    -29,   4, -82, -37, -25, -42,   7,  -8,
+    -26,  16, -18, -13,  30,  59,  18, -47,
+    -16,  37,  43,  40,  35,  50,  37,  -2,
+     -4,   5,  19,  50,  37,  37,   7,  -2,
+     -6,  13,  13,  26,  34,  12,  10,   4,
+      0,  15,  15,  15,  14,  27,  18,  10,
+      4,  15,  16,   0,   7,  21,  33,   1,
+    -33,  -3, -14, -21, -13, -12, -39, -21,
+]
+
+const EG_BISHOP_TABLE: [i32; 64] = [
+    -14, -21, -11,  -8, -7,  -9, -17, -24,
+     -8,  -4,   7, -12, -3, -13,  -4, -14,
+      2,  -8,   0,  -1, -2,   6,   0,   4,
+     -3,   9,  12,   9, 14,  10,   3,   2,
+     -6,   3,  13,  19,  7,  10,  -3,  -9,
+    -12,  -3,   8,  10, 13,   3,  -7, -15,
+    -14, -18,  -7,  -1,  4,  -9, -15, -27,
+    -23,  -9, -23,  -5, -9, -16,  -5, -17,
+]
+
+const MG_ROOK_TABLE: [i32; 64] = [
+     32,  42,  32,  51, 63,  9,  31,  43,
+     27,  32,  58,  62, 80, 67,  26,  44,
+     -5,  19,  26,  36, 17, 45,  61,  16,
+    -24, -11,   7,  26, 24, 35,  -8, -20,
+    -36, -26, -12,  -1,  9, -7,   6, -23,
+    -45, -25, -16, -17,  3,  0,  -5, -33,
+    -44, -16, -20,  -9, -1, 11,  -6, -71,
+    -19, -13,   1,  17, 16,  7, -37, -26,
+]
+
+const EG_ROOK_TABLE: [i32; 64] = [
+    13, 10, 18, 15, 12,  12,   8,   5,
+    11, 13, 13, 11, -3,   3,   8,   3,
+     7,  7,  7,  5,  4,  -3,  -5,  -3,
+     4,  3, 13,  1,  2,   1,  -1,   2,
+     3,  5,  8,  4, -5,  -6,  -8, -11,
+    -4,  0, -5, -1, -7, -12,  -8, -16,
+    -6, -6,  0,  2, -9,  -9, -11,  -3,
+    -9,  2,  3, -1, -5, -13,   4, -20,
+]
+
+const MG_QUEEN_TABLE: [i32; 64] = [
+    -28,   0,  29,  12,  59,  44,  43,  45,
+    -24, -39,  -5,   1, -16,  57,  28,  54,
+    -13, -17,   7,   8,  29,  56,  47,  57,
+    -27, -27, -16, -16,  -1,  17,  -2,   1,
+     -9, -26,  -9, -10,  -2,  -4,   3,  -3,
+    -14,   2, -11,  -2,  -5,   2,  14,   5,
+    -35,  -8,  11,   2,   8,  15,  -3,   1,
+     -1, -18,  -9,  10, -15, -25, -31, -50,
+]
+
+const EG_QUEEN_TABLE: [i32; 64] = [
+     -9,  22,  22,  27,  27,  19,  10,  20,
+    -17,  20,  32,  41,  58,  25,  30,   0,
+    -20,   6,   9,  49,  47,  35,  19,   9,
+      3,  22,  24,  45,  57,  40,  57,  36,
+    -18,  28,  19,  47,  31,  34,  39,  23,
+    -16, -27,  15,   6,   9,  17,  10,   5,
+    -22, -23, -30, -16, -16, -23, -36, -32,
+    -33, -28, -22, -43,  -5, -32, -20, -41,
+]
+
+const MG_KING_TABLE: [i32; 64] = [
+    -65,  23,  16, -15, -56, -34,   2,  13,
+     29,  -1, -20,  -7,  -8,  -4, -38, -29,
+     -9,  24,   2, -16, -20,   6,  22, -22,
+    -17, -20, -12, -27, -30, -25, -14, -36,
+    -49,  -1, -27, -39, -46, -44, -33, -51,
+    -14, -14, -22, -46, -44, -30, -15, -27,
+      1,   7,  -8, -64, -43, -16,   9,   8,
+    -15,  36,  12, -54,   8, -28,  24,  14,
+]
+
+const EG_KING_TABLE: [i32; 64] = [
+    -74, -35, -18, -18, -11,  15,   4, -17,
+    -12,  17,  14,  17,  17,  38,  23,  11,
+     10,  17,  23,  15,  20,  45,  44,  13,
+     -8,  22,  24,  27,  26,  33,  26,   3,
+    -18,  -4,  21,  24,  27,  23,   9, -11,
+    -19,  -3,  11,  21,  23,  16,   7,  -9,
+    -27, -11,   4,  13,  14,   4,  -5, -17,
+    -53, -34, -21, -11, -28, -14, -24, -43,
+]
+
+const PASSED_PAWN_BONUS: [i32; 8] = [0, 5, 10, 20, 35, 60, 100, 0]
+
+priv fn pst_mg(kind: u8, idx: u64) -> i32 {
+    match kind {
+        0 => MG_PAWN_TABLE[idx],
+        1 => MG_KNIGHT_TABLE[idx],
+        2 => MG_BISHOP_TABLE[idx],
+        3 => MG_ROOK_TABLE[idx],
+        4 => MG_QUEEN_TABLE[idx],
+        _ => MG_KING_TABLE[idx],
+    }
+}
+
+priv fn pst_eg(kind: u8, idx: u64) -> i32 {
+    match kind {
+        0 => EG_PAWN_TABLE[idx],
+        1 => EG_KNIGHT_TABLE[idx],
+        2 => EG_BISHOP_TABLE[idx],
+        3 => EG_ROOK_TABLE[idx],
+        4 => EG_QUEEN_TABLE[idx],
+        _ => EG_KING_TABLE[idx],
+    }
+}
+
+pub fn pesto_mg_entry(piece: u8, sq: u8) -> i32 {
+    let color = piece_color(piece)
+    let kind = piece_kind(piece)
+    let tbl_idx: u64 = if color == WHITE { (sq ^ 56).to_u64() } else { sq.to_u64() }
+    MG_VALUE[kind.to_u64()] + pst_mg(kind, tbl_idx)
+}
+
+pub fn pesto_eg_entry(piece: u8, sq: u8) -> i32 {
+    let color = piece_color(piece)
+    let kind = piece_kind(piece)
+    let tbl_idx: u64 = if color == WHITE { (sq ^ 56).to_u64() } else { sq.to_u64() }
+    EG_VALUE[kind.to_u64()] + pst_eg(kind, tbl_idx)
+}
+
+pub fn pesto_phase_inc(piece: u8) -> i32 {
+    GAME_PHASE_INC[piece_kind(piece).to_u64()]
+}
+
+// Piece value for MVV-LVA & SEE
+pub fn mvv_value(kind: u8) -> i32 {
+    match kind {
+        0 => 100,
+        1 => 320,
+        2 => 330,
+        3 => 500,
+        4 => 900,
+        5 => 10000,
+        _ => 0,
+    }
+}
+
+// Fast incremental evaluation using Position's incrementally maintained PeSTO accumulators.
+@overflow(wrap)
+pub fn evaluate_incremental(p: Position) -> i32 {
+    let mg_white = p.mg_white
+    let mg_black = p.mg_black
+    let eg_white = p.eg_white
+    let eg_black = p.eg_black
+    let phase = p.phase
+
+    // Bishop pair bonus
+    if pop_count(p.bb[WB.to_u64()]) >= 2 {
+        mg_white += 30
+        eg_white += 50
+    }
+    if pop_count(p.bb[BB.to_u64()]) >= 2 {
+        mg_black += 30
+        eg_black += 50
+    }
+
+    // Passed pawn bonus (lightweight file-neighbor scan)
+    let wp = p.bb[WP.to_u64()]
+    let bp = p.bb[BP.to_u64()]
+    let tmp_wp = wp
+    while tmp_wp != 0 {
+        let sq = lsb_index(tmp_wp)
+        tmp_wp = tmp_wp & (tmp_wp - 1)
+        let f = sq_file(sq)
+        let r = sq_rank(sq)
+        let fmask = (FILE_A << f.to_u64())
+        if f > 0 { fmask = fmask | (FILE_A << (f - 1).to_u64()) }
+        if f < 7 { fmask = fmask | (FILE_A << (f + 1).to_u64()) }
+        let ahead: u64 = if r < 7 { 0xFFFFFFFFFFFFFFFF << ((r + 1).to_u64() * 8) } else { 0 }
+        if (bp & fmask & ahead) == 0 {
+            let bonus = PASSED_PAWN_BONUS[r.to_u64()]
+            mg_white += bonus / 2
+            eg_white += bonus
+        }
+    }
+    let tmp_bp = bp
+    while tmp_bp != 0 {
+        let sq = lsb_index(tmp_bp)
+        tmp_bp = tmp_bp & (tmp_bp - 1)
+        let f = sq_file(sq)
+        let r = sq_rank(sq)
+        let fmask = (FILE_A << f.to_u64())
+        if f > 0 { fmask = fmask | (FILE_A << (f - 1).to_u64()) }
+        if f < 7 { fmask = fmask | (FILE_A << (f + 1).to_u64()) }
+        let ahead: u64 = if r > 0 { (1u64 << (r.to_u64() * 8)) - 1 } else { 0 }
+        if (wp & fmask & ahead) == 0 {
+            let bonus = PASSED_PAWN_BONUS[(7 - r).to_u64()]
+            mg_black += bonus / 2
+            eg_black += bonus
+        }
+    }
+
+    let mg_score = mg_white - mg_black
+    let eg_score = eg_white - eg_black
+    let mg_phase = if phase > 24 { 24 } else { phase }
+    let eg_phase = 24 - mg_phase
+    let score = (mg_score * mg_phase + eg_score * eg_phase) / 24
+
+    // Endgame mop-up bonus: drive lone/losing king to the corner and bring winning king closer.
+    if mg_phase <= 10 {
+        let abs_score = if score < 0 { 0 - score } else { score }
+        if abs_score >= 350 {
+            let win_side: u8 = if score > 0 { WHITE } else { BLACK }
+            let lose_side: u8 = other_color(win_side)
+            let wk = p.king_sq(win_side)
+            let lk = p.king_sq(lose_side)
+            if wk != NO_SQ && lk != NO_SQ {
+                let lf: i32 = sq_file(lk).to_i32()
+                let lr: i32 = sq_rank(lk).to_i32()
+                let wf: i32 = sq_file(wk).to_i32()
+                let wr: i32 = sq_rank(wk).to_i32()
+                let df_center = if (lf * 2 - 7) < 0 { 7 - lf * 2 } else { lf * 2 - 7 }
+                let dr_center = if (lr * 2 - 7) < 0 { 7 - lr * 2 } else { lr * 2 - 7 }
+                let cmd = (df_center + dr_center) / 2
+                let kf_dist = if (wf - lf) < 0 { lf - wf } else { wf - lf }
+                let kr_dist = if (wr - lr) < 0 { lr - wr } else { wr - lr }
+                let md = kf_dist + kr_dist
+                let mop = cmd * 10 + (14 - md) * 4
+                if win_side == WHITE {
+                    score += mop
+                } else {
+                    score -= mop
+                }
+            }
+        }
+    }
+
+    let stm_score = if p.side == WHITE { score } else { 0 - score }
+    stm_score + 12
+}
+
+@overflow(wrap)
+pub fn evaluate(p: Position) -> i32 {
+    let mg_white: i32 = 0
+    let mg_black: i32 = 0
+    let eg_white: i32 = 0
+    let eg_black: i32 = 0
+    let phase: i32 = 0
+
+    for piece in 0..12u8 {
+        let bb = p.bb[piece.to_u64()]
+        let color = piece_color(piece)
+        let kind = piece_kind(piece)
+        let mv = MG_VALUE[kind.to_u64()]
+        let ev = EG_VALUE[kind.to_u64()]
+        let pi = GAME_PHASE_INC[kind.to_u64()]
+        while bb != 0 {
+            let sq = lsb_index(bb)
+            bb = bb & (bb - 1)
+            let tbl_idx: u64 = if color == WHITE { (sq ^ 56).to_u64() } else { sq.to_u64() }
+            if color == WHITE {
+                mg_white += mv + pst_mg(kind, tbl_idx)
+                eg_white += ev + pst_eg(kind, tbl_idx)
+            } else {
+                mg_black += mv + pst_mg(kind, tbl_idx)
+                eg_black += ev + pst_eg(kind, tbl_idx)
+            }
+            phase += pi
+        }
+    }
+
+    // Bishop pair bonus
+    if pop_count(p.bb[WB.to_u64()]) >= 2 {
+        mg_white += 30
+        eg_white += 50
+    }
+    if pop_count(p.bb[BB.to_u64()]) >= 2 {
+        mg_black += 30
+        eg_black += 50
+    }
+
+    // Passed pawn bonus (lightweight file-neighbor scan)
+    let wp = p.bb[WP.to_u64()]
+    let bp = p.bb[BP.to_u64()]
+    let tmp_wp = wp
+    while tmp_wp != 0 {
+        let sq = lsb_index(tmp_wp)
+        tmp_wp = tmp_wp & (tmp_wp - 1)
+        let f = sq_file(sq)
+        let r = sq_rank(sq)
+        let fmask = (FILE_A << f.to_u64())
+        if f > 0 { fmask = fmask | (FILE_A << (f - 1).to_u64()) }
+        if f < 7 { fmask = fmask | (FILE_A << (f + 1).to_u64()) }
+        let ahead: u64 = if r < 7 { 0xFFFFFFFFFFFFFFFF << ((r + 1).to_u64() * 8) } else { 0 }
+        if (bp & fmask & ahead) == 0 {
+            let bonus = PASSED_PAWN_BONUS[r.to_u64()]
+            mg_white += bonus / 2
+            eg_white += bonus
+        }
+    }
+    let tmp_bp = bp
+    while tmp_bp != 0 {
+        let sq = lsb_index(tmp_bp)
+        tmp_bp = tmp_bp & (tmp_bp - 1)
+        let f = sq_file(sq)
+        let r = sq_rank(sq)
+        let fmask = (FILE_A << f.to_u64())
+        if f > 0 { fmask = fmask | (FILE_A << (f - 1).to_u64()) }
+        if f < 7 { fmask = fmask | (FILE_A << (f + 1).to_u64()) }
+        let ahead: u64 = if r > 0 { (1u64 << (r.to_u64() * 8)) - 1 } else { 0 }
+        if (wp & fmask & ahead) == 0 {
+            let bonus = PASSED_PAWN_BONUS[(7 - r).to_u64()]
+            mg_black += bonus / 2
+            eg_black += bonus
+        }
+    }
+
+    let mg_score = mg_white - mg_black
+    let eg_score = eg_white - eg_black
+    let mg_phase = if phase > 24 { 24 } else { phase }
+    let eg_phase = 24 - mg_phase
+    let score = (mg_score * mg_phase + eg_score * eg_phase) / 24
+    let stm_score = if p.side == WHITE { score } else { 0 - score }
+    stm_score + 12 // small tempo bonus
+}

@@ -1,0 +1,177 @@
+namespace blood_chess
+
+// Quantized 2-perspective incremental NNUE inference (768 -> 64x2 -> 1, SCReLU).
+// Binary format ("BLNN" v1, little-endian):
+//   [0..4]   magic   = 0x424C4E4E
+//   [4..8]   version = 1 (u32)
+//   [8..12]  hidden  = 64 (u32)
+//   [...]    feature_weights: 768 * 64 * i16
+//   [...]    feature_bias:    64 * i16
+//   [...]    output_weights:  128 * i16 (stm[0..64], ntm[64..128])
+//   [...]    output_bias:     i32
+
+pub const NNUE_INPUTS: u64 = 768
+pub const NNUE_HIDDEN: u64 = 64
+pub const NNUE_QA: i32 = 255
+pub const NNUE_QB: i32 = 64
+pub const NNUE_SCALE: i32 = 400
+const NNUE_MAGIC: u32 = 0x424C4E4E
+
+pub struct NnueWeights {
+    pub loaded: bool
+    pub ft_weights: Vec<i16> // 768 * 64
+    pub ft_bias: Vec<i16>    // 64
+    pub out_weights: Vec<i16>// 128
+    pub out_bias: i32
+}
+
+pub struct NnueAccumulator {
+    pub white: Vec<i16> // 64
+    pub black: Vec<i16> // 64
+}
+
+pub fn NnueWeights.empty() -> NnueWeights {
+    let ft_weights: Vec<i16> = Vec.with_capacity(NNUE_INPUTS * NNUE_HIDDEN)
+    for _ in 0..(NNUE_INPUTS * NNUE_HIDDEN) { ft_weights.push(0) }
+    let ft_bias: Vec<i16> = Vec.with_capacity(NNUE_HIDDEN)
+    for _ in 0..NNUE_HIDDEN { ft_bias.push(0) }
+    let out_weights: Vec<i16> = Vec.with_capacity(NNUE_HIDDEN * 2)
+    for _ in 0..(NNUE_HIDDEN * 2) { out_weights.push(0) }
+    NnueWeights { loaded: false, ft_weights, ft_bias, out_weights, out_bias: 0 }
+}
+
+@overflow(wrap)
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+@overflow(wrap)
+priv fn read_i16_le(data: [u8], off: u64) -> i16 {
+    let lo = data[off].to_u16()
+    let hi = data[off + 1].to_u16()
+    let u = lo | (hi << 8)
+    u.to_i16()
+}
+
+@overflow(wrap)
+priv fn read_i32_le(data: [u8], off: u64) -> i32 {
+    read_u32_le(data, off).to_i32()
+}
+
+pub fn NnueWeights.from_file(path: str) -> NnueWeights needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read(path)?
+    let view = raw.view_of()
+    let header_len: u64 = 12
+    let ft_w_bytes = NNUE_INPUTS * NNUE_HIDDEN * 2
+    let ft_b_bytes = NNUE_HIDDEN * 2
+    let out_w_bytes = NNUE_HIDDEN * 2 * 2
+    let out_b_bytes: u64 = 4
+    let expected = header_len + ft_w_bytes + ft_b_bytes + out_w_bytes + out_b_bytes
+    if view.len() < expected {
+        fail std.Malformed { at: view.len() }
+    }
+    let magic = read_u32_le(view, 0)
+    let version = read_u32_le(view, 4)
+    let hidden = read_u32_le(view, 8)
+    if magic != NNUE_MAGIC || version != 1 || hidden.to_u64() != NNUE_HIDDEN {
+        fail std.Malformed { at: 0 }
+    }
+
+    let off: u64 = 12
+    let ft_weights: Vec<i16> = Vec.with_capacity(NNUE_INPUTS * NNUE_HIDDEN)
+    for _ in 0..(NNUE_INPUTS * NNUE_HIDDEN) {
+        ft_weights.push(read_i16_le(view, off))
+        off += 2
+    }
+    let ft_bias: Vec<i16> = Vec.with_capacity(NNUE_HIDDEN)
+    for _ in 0..NNUE_HIDDEN {
+        ft_bias.push(read_i16_le(view, off))
+        off += 2
+    }
+    let out_weights: Vec<i16> = Vec.with_capacity(NNUE_HIDDEN * 2)
+    for _ in 0..(NNUE_HIDDEN * 2) {
+        out_weights.push(read_i16_le(view, off))
+        off += 2
+    }
+    let out_bias = read_i32_le(view, off)
+    NnueWeights { loaded: true, ft_weights, ft_bias, out_weights, out_bias }
+}
+
+pub fn nnue_feature_idx(perspective: u8, piece: u8, sq: u8) -> u64 {
+    let p_col = piece_color(piece)
+    let p_kind = piece_kind(piece)
+    let rel_col: u64 = if p_col == perspective { 0 } else { 1 }
+    let rel_sq: u64 = if perspective == WHITE { sq.to_u64() } else { (sq ^ 56).to_u64() }
+    rel_col * 384 + p_kind.to_u64() * 64 + rel_sq
+}
+
+pub fn NnueAccumulator.new(w: NnueWeights) -> NnueAccumulator {
+    let white: Vec<i16> = Vec.with_capacity(NNUE_HIDDEN)
+    let black: Vec<i16> = Vec.with_capacity(NNUE_HIDDEN)
+    for i in 0..NNUE_HIDDEN {
+        white.push(w.ft_bias[i])
+        black.push(w.ft_bias[i])
+    }
+    NnueAccumulator { white, black }
+}
+
+pub fn NnueAccumulator.reset(mut acc: NnueAccumulator, w: NnueWeights) {
+    for i in 0..NNUE_HIDDEN {
+        acc.white[i] = w.ft_bias[i]
+        acc.black[i] = w.ft_bias[i]
+    }
+}
+
+@overflow(wrap)
+pub fn NnueAccumulator.add_piece(mut acc: NnueAccumulator, w: NnueWeights, piece: u8, sq: u8) {
+    if !w.loaded { return }
+    let wf = nnue_feature_idx(WHITE, piece, sq) * NNUE_HIDDEN
+    let bf = nnue_feature_idx(BLACK, piece, sq) * NNUE_HIDDEN
+    for i in 0..NNUE_HIDDEN {
+        acc.white[i] = acc.white[i] + w.ft_weights[wf + i]
+        acc.black[i] = acc.black[i] + w.ft_weights[bf + i]
+    }
+}
+
+@overflow(wrap)
+pub fn NnueAccumulator.remove_piece(mut acc: NnueAccumulator, w: NnueWeights, piece: u8, sq: u8) {
+    if !w.loaded { return }
+    let wf = nnue_feature_idx(WHITE, piece, sq) * NNUE_HIDDEN
+    let bf = nnue_feature_idx(BLACK, piece, sq) * NNUE_HIDDEN
+    for i in 0..NNUE_HIDDEN {
+        acc.white[i] = acc.white[i] - w.ft_weights[wf + i]
+        acc.black[i] = acc.black[i] - w.ft_weights[bf + i]
+    }
+}
+
+pub fn NnueAccumulator.refresh(mut acc: NnueAccumulator, w: NnueWeights, p: Position) {
+    acc.reset(w)
+    if !w.loaded { return }
+    for sq in 0..64u8 {
+        let pc = p.mailbox[sq.to_u64()]
+        if pc != EMPTY {
+            acc.add_piece(w, pc, sq)
+        }
+    }
+}
+
+priv fn screlu(x: i16) -> i32 {
+    let v: i32 = x.to_i32()
+    let c: i32 = if v < 0 { 0 } else if v > NNUE_QA { NNUE_QA } else { v }
+    c * c
+}
+
+pub fn nnue_evaluate(acc: NnueAccumulator, w: NnueWeights, side: u8) -> i32 {
+    let sum: i32 = w.out_bias
+    let stm = if side == WHITE { acc.white } else { acc.black }
+    let ntm = if side == WHITE { acc.black } else { acc.white }
+    for i in 0..NNUE_HIDDEN {
+        sum += screlu(stm[i]) * w.out_weights[i].to_i32()
+        sum += screlu(ntm[i]) * w.out_weights[NNUE_HIDDEN + i].to_i32()
+    }
+    let out = (sum / NNUE_QA) * NNUE_SCALE / (NNUE_QA * NNUE_QB)
+    out
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "blood_chess"
+    version: "0.1.0"
+    entry: "blood_chess.main"
+}

@@ -1,0 +1,259 @@
+namespace blood_chess
+
+priv fn format_score(score: i32) -> str {
+    if score > MATE_THRESHOLD {
+        let plies = MATE_SCORE - score
+        let moves = (plies + 1) / 2
+        return "M+$moves"
+    }
+    if score < (0 - MATE_THRESHOLD) {
+        let plies = MATE_SCORE + score
+        let moves = (plies + 1) / 2
+        return "M-$moves"
+    }
+    if score >= 0 {
+        return "+$score cp"
+    }
+    "$score cp"
+}
+
+priv fn format_pv(pv: Vec<u32>) -> str {
+    let parts: Vec<str> = Vec.with_capacity(pv.len())
+    for i in 0..pv.len() {
+        parts.push(move_to_uci(pv[i]))
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte(10)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+priv fn read_line(mut in_buf: std.bytes.Bytes, mut in_pos: Vec<u64>) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    loop {
+        let view = in_buf.view_of()
+        let pos = in_pos[0]
+        if pos < view.len() {
+            let ch = view[pos]
+            in_pos[0] = pos + 1
+            if ch == 10 {
+                break
+            }
+            if ch != 13 {
+                out.push_byte(ch)
+            }
+        } else {
+            in_buf.clear()
+            in_pos[0] = 0
+            let n = std.sys.Stdio.read_in(mut in_buf)?
+            if n == 0 {
+                if out.len() == 0 { return .None }
+                break
+            }
+        }
+    }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn print_game_status(mut pos: Position, z: Zobrist) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let legal = pos.gen_legal_moves(z)
+    if legal.len() == 0 {
+        if pos.in_check(pos.side) {
+            let winner = if pos.side == WHITE { "Black" } else { "White" }
+            print_line("CHECKMATE! $winner wins.")?
+        } else {
+            print_line("STALEMATE! Game drawn.")?
+        }
+        return true
+    }
+    if pos.is_fifty_move_draw() {
+        print_line("DRAW by 50-move rule.")?
+        return true
+    }
+    if pos.is_repetition(3) {
+        print_line("DRAW by threefold repetition.")?
+        return true
+    }
+    if pos.is_insufficient_material() {
+        print_line("DRAW by insufficient material.")?
+        return true
+    }
+    false
+}
+
+priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_line("Commands:")?
+    print_line("  <uci>        Make a move (e.g. e2e4, e7e8q, e1g1)")?
+    print_line("  go           Ask the engine to play the current side")?
+    print_line("  depth <N>    Set search depth (default 5)")?
+    print_line("  side w|b     Set human side (white or black)")?
+    print_line("  moves        List all legal moves")?
+    print_line("  undo         Undo the last half-move")?
+    print_line("  board        Show the board")?
+    print_line("  fen          Print current FEN")?
+    print_line("  set <fen>    Load a FEN position")?
+    print_line("  perft <N>    Run perft to depth N")?
+    print_line("  new          Start a new game")?
+    print_line("  help         Show this help")?
+    print_line("  quit         Exit")?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let z = Zobrist.new()
+    let engine = Engine.new()
+    let pos = Position.from_fen(START_FEN, z)?
+    let depth: i32 = 5
+    let human_side: u8 = WHITE
+    let in_buf = std.bytes.Bytes.with_capacity(4096)
+    let in_pos: Vec<u64> = [0]
+
+    // Peek first command: if "uci", switch cleanly into standard UCI mode without CLI banner.
+    let first_opt = read_line(mut in_buf, mut in_pos)?
+    let .Some(first_raw) = first_opt else { return }
+    let first_line = first_raw.trim()
+    if first_line == "uci" {
+        run_uci_loop(mut engine, mut pos, z, mut in_buf, mut in_pos)?
+        return
+    }
+
+    print_line("blood_chess — Magic Bitboard + Incremental PeSTO/NNUE + PVS/SEE/IIR/ProbCut/SE/SMP Engine")?
+    print_line("Type 'help' for commands, 'uci' for UCI mode, or enter a UCI move like 'e2e4'.")?
+    print_line(pos.render_board())?
+
+    let queued_first = first_line
+    let has_queued = queued_first.len() > 0
+
+    loop {
+        let game_over = print_game_status(mut pos, z)?
+        let _ = game_over
+        std.sys.Stdio.write_out("> ")?
+        let raw_line = if has_queued {
+            has_queued = false
+            queued_first.clone()
+        } else {
+            let line_opt = read_line(mut in_buf, mut in_pos)?
+            let .Some(r) = line_opt else { break }
+            move r
+        }
+        let line = raw_line.trim()
+        if line.len() == 0 { continue }
+
+        if line == "uci" {
+            run_uci_loop(mut engine, mut pos, z, mut in_buf, mut in_pos)?
+            break
+        } else if line == "quit" || line == "exit" {
+            break
+        } else if line == "help" {
+            print_help()?
+        } else if line == "board" {
+            print_line(pos.render_board())?
+        } else if line == "fen" {
+            print_line(pos.to_fen())?
+        } else if line == "new" {
+            pos = Position.from_fen(START_FEN, z)?
+            engine = Engine.new()
+            print_line(pos.render_board())?
+        } else if line == "undo" {
+            if pos.undos.len() > 0 {
+                pos.unmake_move(z)
+                print_line(pos.render_board())?
+            } else {
+                print_line("Nothing to undo.")?
+            }
+        } else if line == "moves" {
+            let legal = pos.gen_legal_moves(z)
+            let names: Vec<str> = Vec.with_capacity(legal.len())
+            for i in 0..legal.len() { names.push(move_to_uci(legal[i])) }
+            print_line("Legal moves (${legal.len()}): ${std.text.join(names, " ")}")?
+        } else if line.starts_with("depth ") {
+            let arg = line[6..].trim()
+            let parsed = (try std.num.parse_u64(arg)).ok()
+            if parsed is .Some(d) {
+                if d >= 1 && d <= 20 {
+                    depth = d.to_i32()
+                    print_line("Search depth set to $depth.")?
+                } else {
+                    print_line("Depth must be between 1 and 20.")?
+                }
+            } else {
+                print_line("Invalid depth: $arg")?
+            }
+        } else if line.starts_with("side ") {
+            let arg = line[5..].trim()
+            if arg == "w" || arg == "white" {
+                human_side = WHITE
+                print_line("Human side: White.")?
+            } else if arg == "b" || arg == "black" {
+                human_side = BLACK
+                print_line("Human side: Black.")?
+            } else {
+                print_line("Use 'side white' or 'side black'.")?
+            }
+        } else if line.starts_with("set ") {
+            let fen = line[4..].trim()
+            let next = try Position.from_fen(fen, z)
+            match next {
+                .Ok(np) => {
+                    pos = np
+                    print_line(pos.render_board())?
+                }
+                .Err(_) => {
+                    print_line("Invalid FEN: $fen")?
+                }
+            }
+        } else if line.starts_with("perft ") {
+            let arg = line[6..].trim()
+            let parsed = (try std.num.parse_u64(arg)).ok()
+            if parsed is .Some(d) {
+                let nodes = pos.perft(z, d.to_u32())
+                print_line("perft($d) = $nodes nodes")?
+            } else {
+                print_line("Invalid perft depth: $arg")?
+            }
+        } else if line == "go" {
+            let legal = pos.gen_legal_moves(z)
+            if legal.len() == 0 {
+                let _ = print_game_status(mut pos, z)?
+                continue
+            }
+            let res = engine.search(mut pos, z, depth, 0)
+            let uci = move_to_uci(res.best_move)
+            let sc_str = format_score(res.score)
+            let pv_str = format_pv(res.pv)
+            pos.make_move(z, res.best_move)
+            print_line("Engine plays: $uci  | score: $sc_str | depth: ${res.depth} | nodes: ${res.nodes}")?
+            if pv_str.len() > 0 {
+                print_line("PV: $pv_str")?
+            }
+            print_line(pos.render_board())?
+        } else {
+            let mv_opt = pos.find_legal_move(z, line)
+            let .Some(mv) = mv_opt else {
+                print_line("Illegal or unknown command: '$line' (type 'moves' or 'help')")?
+                continue
+            }
+            pos.make_move(z, mv)
+            print_line(pos.render_board())?
+            // If playing against engine, respond automatically
+            if pos.side != human_side {
+                let legal = pos.gen_legal_moves(z)
+                if legal.len() > 0 && !pos.is_fifty_move_draw() && !pos.is_repetition(3) && !pos.is_insufficient_material() {
+                    let res = engine.search(mut pos, z, depth, 0)
+                    let uci = move_to_uci(res.best_move)
+                    let sc_str = format_score(res.score)
+                    let pv_str = format_pv(res.pv)
+                    pos.make_move(z, res.best_move)
+                    print_line("Engine plays: $uci  | score: $sc_str | depth: ${res.depth} | nodes: ${res.nodes}")?
+                    if pv_str.len() > 0 {
+                        print_line("PV: $pv_str")?
+                    }
+                    print_line(pos.render_board())?
+                }
+            }
+        }
+    }
+}
